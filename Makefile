@@ -54,3 +54,10 @@ run-dump: img
 		-netdev user,id=n0 \
 		-device rtl8139,netdev=n0 \
 		-object filter-dump,id=f1,netdev=n0,file=$(BUILD)/ghostos.pcap
+
+.PHONY: test-crypto
+test-crypto: $(BUILD)
+	nasm -f elf32 tests/crypto_record.asm -o $(BUILD)/crypto_record.o
+	ld -m elf_i386 -o $(BUILD)/crypto_record $(BUILD)/crypto_record.o
+	$(BUILD)/crypto_record
+	@echo "GhostTLS crypto record tests passed"

@@ -1,0 +1,14 @@
+name: GhostOS build and crypto tests
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y nasm binutils
+      - run: make img
+      - run: make test-crypto

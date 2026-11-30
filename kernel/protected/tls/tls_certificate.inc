@@ -12,23 +12,8 @@ tls_set_certificate_pin:
     call pm_skip_first_word
     call pm_skip_spaces
     mov edi, tls_certificate_pin
-    mov ecx, 32
-    cld
-.byte:
-    lodsb
-    call tls_pin_hex_digit
+    call pm_parse_hex32
     jc .usage
-    mov ah, al
-    shl ah, 4
-    lodsb
-    call tls_pin_hex_digit
-    jc .usage
-    or al, ah
-    stosb
-    loop .byte
-    call pm_skip_spaces
-    cmp byte [esi], 0
-    jne .usage
     mov byte [tls_pin_ready], 1
     mov esi, tls_pin_set_msg
     jmp .print
@@ -40,6 +25,31 @@ tls_set_certificate_pin:
 .print:
     call pm_print_string
     popad
+    ret
+
+; ESI = 64 hexadecimal digits followed by end of command, EDI = output.
+pm_parse_hex32:
+    mov ecx, 32
+    cld
+.byte:
+    lodsb
+    call tls_pin_hex_digit
+    jc .invalid
+    mov ah, al
+    shl ah, 4
+    lodsb
+    call tls_pin_hex_digit
+    jc .invalid
+    or al, ah
+    stosb
+    loop .byte
+    call pm_skip_spaces
+    cmp byte [esi], 0
+    jne .invalid
+    clc
+    ret
+.invalid:
+    stc
     ret
 
 tls_pin_hex_digit:
@@ -60,8 +70,9 @@ tls_pin_hex_digit:
     ret
 
 ; ESI = complete Certificate handshake message, EAX = length.
-; A pinned connection accepts a single DER certificate with an RSA key.
-tls_check_pinned_certificate:
+; TLS accepts a single DER leaf with an RSA key. Relay identity is bound
+; to its hash by the Tor CERTS handshake.
+tls_check_server_leaf:
     pushad
     cmp eax, 14
     jb .fail
@@ -85,16 +96,19 @@ tls_check_pinned_certificate:
     jne .fail
     cmp word [ebx], 0
     jne .fail
-    mov edi, tls_transcript_hash
+    mov edi, tls_peer_leaf_hash
     call sha256_hash_buffer
+    cmp byte [tls_pin_ready], 1
+    jne .public_key
     push esi
-    mov esi, tls_transcript_hash
+    mov esi, tls_peer_leaf_hash
     mov edi, tls_certificate_pin
     mov ecx, 8
     cld
     repe cmpsd
     pop esi
     jne .fail
+.public_key:
     mov edi, ebx
     call tls_der_rsa_public_key
     jc .fail
@@ -267,6 +281,7 @@ tls_verify_context_len equ $ - tls_verify_context
 tls_rsa_algorithm db 6,9,2Ah,86h,48h,86h,0F7h,0Dh,1,1,1,5,0
 tls_rsa_algorithm_len equ $ - tls_rsa_algorithm
 tls_certificate_pin times 32 db 0
+tls_peer_leaf_hash times 32 db 0
 tls_certificate_modulus dd 0
 tls_pin_ready db 0
 tls_pin_set_msg db 'TLS certificate pin set',13,0

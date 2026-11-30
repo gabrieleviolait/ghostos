@@ -25,14 +25,26 @@ not claimed yet.
   The guest checks an independent `CREATED2` vector, matches all 92 bytes of
   circuit key material, and rejects an altered AUTH and a low-order peer key.
   The same test checks link 4/5 negotiation and fixed and variable cell framing.
+- `make test-tor-channel` starts an OpenSSL test peer with independently signed
+  Tor `CERTS`. The guest completes `VERSIONS`, validates the Ed25519 identity
+  and TLS certificate binding, accepts `AUTH_CHALLENGE`, and exchanges
+  `NETINFO`. The test checks refusal of the wrong identity, expired certificate,
+  mismatched TLS leaf, and altered signature.
 - Assembly test harness: RFC 8439 ciphertext/tag, tamper rejection,
   TLS sequence nonce, padding, truncated record, wrong sequence and bad tag.
 
-Run `make test-tcp test-tls test-ntor test-crypto` on Linux. The three QEMU
-targets boot the guest. `test-crypto` executes the kernel Assembly routines in
-an i386 ELF harness. The ntor and cell tests use local vectors.
+Run `make test-tcp test-tls test-ntor test-tor-channel test-crypto` on Linux.
+`test-crypto` executes the kernel Assembly routines in i386 ELF harnesses.
+The ntor and cell tests use local vectors.
 
-The reserved kernel region is now 224 sectors (BPB 225 reserved sectors); the bootloader relocates to 0x37C00 rather than into the kernel load range. The image builder checks the BPB for layout drift.
+The bootloader reserves 288 sectors for the kernel. The image builder
+checks the BPB and the boot assembly checks space below the real-mode stack.
+
+`torpin ED25519_HEX` configures an independently trusted relay identity.
+`torlink IP PORT` connects to that numeric ORPort and authenticates its
+channel. `torstatus` displays the negotiated link version and `torstop`
+closes the channel. Certificate expiration is checked against the PC UTC
+clock, supplied by QEMU in the guest tests.
 
 ## Required before declaring the browser functional
 
@@ -45,8 +57,8 @@ The reserved kernel region is now 224 sectors (BPB 225 reserved sectors); the bo
    pinned TLS client supports one RSA-2048 leaf, an explicit DER fingerprint,
    and ChaCha20-Poly1305. Certificate chains, KeyUpdate, and connection
    resumption remain pending.
-3. Authenticate the Tor TLS channel by validating the Ed25519 CERTS chain and
-   its binding to the presented TLS certificate. Complete AUTH_CHALLENGE and NETINFO.
+3. Select authenticated relay identities and ORPorts from the verified
+   directory. The current diagnostics require an explicit Ed25519 identity.
 4. Validate directory authority signatures, consensus freshness and descriptor
    digests. `TORRELAYS.GHT` contains demonstration entries.
 5. Wire the native CREATE2/CREATED2 and ntor code to authenticated channels.
@@ -59,9 +71,9 @@ The reserved kernel region is now 224 sectors (BPB 225 reserved sectors); the bo
 8. End-to-end QEMU tests against a controlled Tor network and then the public
    network; confirm no destination traffic escapes the circuit.
 
-Planned terminal UX: `torstart`, `torstatus`, `browse https://example.org`,
-`torstop`. These are **planned interfaces**, not commands added by this branch.
-The current `torconn` and `torversions` are debug-only.
+`torstart` and `browse https://example.org` remain pending. `torstatus` and
+`torstop` operate on the authenticated channel. `torconn` and `torversions`
+remain diagnostics for TCP and cell construction.
 
 Protocol references are [Tor cells](https://spec.torproject.org/tor-spec/cell-packet-format.html),
 [Tor channel authentication](https://spec.torproject.org/tor-spec/negotiating-channels.html),

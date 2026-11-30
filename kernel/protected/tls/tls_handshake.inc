@@ -7,6 +7,7 @@ TLS_PHASE_ENCRYPTED_EXTENSIONS equ 1
 TLS_PHASE_FINISHED equ 4
 TLS_PHASE_STOPPED equ 5
 TLS_PHASE_APPLICATION equ 6
+TLS_PHASE_TOR equ 7
 TLS_WIRE_CAP equ TLS_RECORD_MAX_CIPHERTEXT + 5
 TLS_TRANSCRIPT_CAP equ 65536
 
@@ -28,6 +29,8 @@ tls_cancel_peer_flight:
     mov byte [tls_handshake_secrets_ready], 0
     mov byte [tls_handshake_key_iv_ready], 0
     mov byte [tls_pin_ready], 0
+    mov byte [tls_relay_mode], 0
+    call tor_forget_channel
     mov dword [tls_certificate_modulus], 0
     mov dword [tls_serverhello_saved_len], 0
     xor eax, eax
@@ -332,11 +335,14 @@ tls_process_server_messages:
     call tls_check_encrypted_extensions
     jc .invalid
 .maybe_authenticate:
+    cmp byte [tls_relay_mode], 1
+    je .check_certificate
     cmp byte [tls_pin_ready], 1
     jne .record_message
+.check_certificate:
     cmp edi, 2
     jne .maybe_cv
-    call tls_check_pinned_certificate
+    call tls_check_server_leaf
     jnc .record_message
     mov esi, tls_pin_mismatch_msg
     jmp .verification_failed
@@ -364,6 +370,8 @@ tls_process_server_messages:
     jc .invalid
     mov esi, tls_server_finished_msg
     call pm_print_string
+    cmp byte [tls_relay_mode], 1
+    je .send_finished
     cmp byte [tls_pin_ready], 1
     je .send_finished
     mov esi, tls_unverified_msg
@@ -375,9 +383,14 @@ tls_process_server_messages:
 .send_finished:
     call tls_finish_client
     jc .invalid
+    cmp byte [tls_relay_mode], 1
+    je .relay_tls
     mov byte [tls_peer_phase], TLS_PHASE_APPLICATION
     mov esi, tls_connected_msg
     call pm_print_string
+    jmp .waiting
+.relay_tls:
+    mov byte [tls_peer_phase], TLS_PHASE_TOR
     jmp .waiting
 .verification_failed:
     call pm_print_string
@@ -488,6 +501,7 @@ tls_handshake_offset dd 0
 tls_hello_used dd 0
 tls_server_record_seq dq 0
 tls_peer_phase db TLS_PHASE_STOPPED
+tls_relay_mode db 0
 tls_finished_key times 32 db 0
 tls_verify_data times 32 db 0
 tls_label_finished db 'finished'

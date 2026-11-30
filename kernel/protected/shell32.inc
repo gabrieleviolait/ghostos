@@ -123,6 +123,22 @@ shell32_loop:
     call pm_starts_with_word
     jc pm_do_torconn
 
+    mov edi, pm_cmd_torpin
+    call pm_starts_with_word
+    jc pm_do_torpin
+
+    mov edi, pm_cmd_torlink
+    call pm_starts_with_word
+    jc pm_do_torlink
+
+    mov edi, pm_cmd_torstatus
+    call pm_starts_with_word
+    jc pm_do_torstatus
+
+    mov edi, pm_cmd_torstop
+    call pm_starts_with_word
+    jc pm_do_torstop
+
     mov edi, pm_cmd_ntortest
     call pm_starts_with_word
     jc pm_do_ntortest
@@ -768,6 +784,22 @@ pm_do_torcelltest:
     call tor_cell_test
     jmp shell32_loop
 
+pm_do_torpin:
+    call tor_pin_cmd
+    jmp shell32_loop
+
+pm_do_torlink:
+    call tor_link_cmd
+    jmp shell32_loop
+
+pm_do_torstatus:
+    call tor_status_cmd
+    jmp shell32_loop
+
+pm_do_torstop:
+    call tor_stop_cmd
+    jmp shell32_loop
+
 ghosttor_build_versions_cell:
     mov edi, ghosttor_versions_cell
     call tor_build_versions
@@ -945,6 +977,17 @@ ghosttor_print_string_field:
 ; ESI = dotted IPv4 string, EDI = 4-byte output.
 ; Carry clear on success, set on parse failure.
 ghosttor_parse_ipv4_to:
+    call net_parse_ipv4_token
+    jc .fail
+    cmp byte [esi], 0
+    jne .fail
+    ret
+.fail:
+    stc
+    ret
+
+; As above, leaving ESI immediately after the last decimal octet.
+net_parse_ipv4_token:
     mov ecx, 4
 
 .next_octet:
@@ -961,8 +1004,6 @@ ghosttor_parse_ipv4_to:
     jmp .next_octet
 
 .done:
-    cmp byte [esi], 0
-    jne .fail
     clc
     ret
 
@@ -1475,7 +1516,7 @@ pm_help_msg db \
 'RX2: rxkick rxdebug rxreset rxmode rxtest rxstatus',13,\
 'TASK: tasks yield',13,\
 'GHOSTTOR: torrelays torpick torstate torconn torversions ntortest',13,\
-'          torcelltest',13,\
+'          torcelltest torpin torlink torstatus torstop',13,\
 'FS: ls cat browse run halt',13,0
 pm_version_msg db 'ghost32',13,0
 pm_unknown_msg db '?',13,0
@@ -1519,6 +1560,10 @@ pm_cmd_torrelays db 'torrelays',0
 pm_cmd_torpick db 'torpick',0
 pm_cmd_torstate db 'torstate',0
 pm_cmd_torconn db 'torconn',0
+pm_cmd_torpin db 'torpin',0
+pm_cmd_torlink db 'torlink',0
+pm_cmd_torstatus db 'torstatus',0
+pm_cmd_torstop db 'torstop',0
 pm_cmd_ntortest db 'ntortest',0
 pm_cmd_torcelltest db 'torcelltest',0
 pm_cmd_torversions db 'torversions',0

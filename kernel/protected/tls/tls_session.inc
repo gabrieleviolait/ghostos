@@ -1,5 +1,5 @@
 ; Application traffic for the pinned TLS 1.3 client.
-TLS_WRITE_CAP equ 512
+TLS_WRITE_CAP equ 1024
 TLS_WRITE_MAX equ TLS_WRITE_CAP - 22
 
 tls_finish_client:
@@ -156,22 +156,21 @@ tls_send_record:
     ret
 
 tls_send_application_record:
+    push edx
+    push ebp
+    push ebx
     mov edx, tls_client_app_key
     mov ebp, tls_client_app_iv
     mov ebx, tls_client_record_seq
-    jmp tls_send_record
+    call tls_send_record
+    pop ebx
+    pop ebp
+    pop edx
+    ret
 
-tls_get_loopback:
-    pushad
-    cmp byte [tls_peer_phase], TLS_PHASE_APPLICATION
-    jne .unavailable
-    mov esi, tls_http_request
-    mov ecx, tls_http_request_len
-    mov al, 17h
-    call tls_send_application_record
-    jc .invalid
-    mov ebp, 128
-.read:
+; EDI = authenticated plaintext, EAX = length and EDX = inner type.
+; CF on timeout, read failure or authentication failure.
+tls_read_application_record:
     call tls_read_record
     jc .invalid
     test eax, eax
@@ -189,6 +188,23 @@ tls_get_loopback:
     jc .invalid
     add dword [tls_server_record_seq], 1
     adc dword [tls_server_record_seq + 4], 0
+    ret
+.invalid:
+    stc
+    ret
+
+tls_get_loopback:
+    pushad
+    cmp byte [tls_peer_phase], TLS_PHASE_APPLICATION
+    jne .unavailable
+    mov esi, tls_http_request
+    mov ecx, tls_http_request_len
+    mov al, 17h
+    call tls_send_application_record
+    jc .invalid
+    mov ebp, 128
+.read:
+    call tls_read_application_record
     jc .invalid
     cmp dl, 15h
     je .alert

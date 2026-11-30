@@ -4,6 +4,7 @@
 
 [BITS 16]
 [ORG 0x7C00]
+%include "kernel/config.inc"
 
     jmp short relocate_bootloader
     nop
@@ -11,7 +12,7 @@
 OEMLabel            db 'GHOSTOS '
 BytesPerSector      dw 512
 SectorsPerCluster   db 1
-ReservedSectors     dw 225
+ReservedSectors     dw KERNEL_SECTORS + 1
 NumberOfFATs        db 2
 RootEntries         dw 224
 TotalSectors16      dw 2880
@@ -35,7 +36,9 @@ BOOT_STACK_TOP         equ 0xF000
 KERNEL_SEG             equ 0x0000
 KERNEL_OFFSET          equ 0x1000
 KERNEL_LBA             equ 1
-KERNEL_SECTORS         equ 224
+%if KERNEL_OFFSET + KERNEL_SIZE > STACK_SEG * 16 + STACK_TOP - 0x2000
+    %error Kernel load area is too close to the real-mode stack
+%endif
 
 SECTORS_PER_TRACK      equ 18
 HEADS                  equ 2

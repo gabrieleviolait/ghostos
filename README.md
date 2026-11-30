@@ -29,7 +29,7 @@ The project is developed as a learning and research platform to explore how mode
 | TLS 1.3 with Pinned Leaf     | ✅ Local QEMU tests |
 | GhostTor Relay Seed         | ✅ Experimental |
 | Tor Cell Framing and ntor   | ✅ Local QEMU vectors |
-| Tor Relay Channel           | ⬜ Planned      |
+| Tor Relay Channel           | ✅ Local QEMU tests with a pinned identity |
 
 ---
 
@@ -75,7 +75,8 @@ The project is developed as a learning and research platform to explore how mode
 * Relay candidate count output
 * Selected relay state storage for future GhostTor steps
 * Link 4/5 cell framing, CREATE2/CREATED2 encoding and client ntor tested with local vectors
-* Relay channel authentication and circuit creation remain pending
+* Ed25519 relay channel authentication with `torpin` and `torlink`
+* Circuit creation over the authenticated channel remains pending
 
 ### Cryptography
 
@@ -158,7 +159,7 @@ This branch hardens the unfinished native TLS implementation: hardware-backed ep
 
 QEMU must expose RDRAND to use the new network ClientHello (try `-cpu max` or a compatible accelerated CPU). There is deliberately no deterministic fallback.
 
-GhostTLS now completes a TLS 1.3 handshake with an explicitly pinned RSA-2048 leaf certificate using X25519, RSA-PSS-SHA256 and ChaCha20-Poly1305. The QEMU test exchanges an HTTPS request and response with OpenSSL on loopback and checks TLS `close_notify`. Public Web PKI validation, Tor relay authentication, directory verification, multi-hop circuits, and terminal browsing remain pending.
+GhostTLS completes a TLS 1.3 handshake with an explicitly pinned RSA-2048 leaf certificate using X25519, RSA-PSS-SHA256 and ChaCha20-Poly1305. The QEMU test exchanges HTTPS with OpenSSL on loopback. GhostTor also authenticates the relay's Ed25519 CERTS chain and verifies its binding to the TLS leaf. Public Web PKI validation, directory verification, multi-hop circuits, and terminal browsing remain pending.
 
 ## Development Status
 

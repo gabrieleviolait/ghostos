@@ -13,4 +13,4 @@ jobs:
       - run: make img
       - run: make test-crypto
         if: always()
-      - run: make test-tcp test-tls test-ntor
+      - run: make test-tcp test-tls test-ntor test-tor-channel

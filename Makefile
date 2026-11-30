@@ -62,6 +62,10 @@ test-crypto: $(BUILD)
 	ld -m elf_i386 -o $(BUILD)/crypto_record $(BUILD)/crypto_record.o
 	$(BUILD)/crypto_record
 	@echo "GhostTLS crypto record tests passed"
+	nasm -f elf32 tests/ed25519.asm -o $(BUILD)/ed25519.o
+	ld -m elf_i386 -o $(BUILD)/ed25519 $(BUILD)/ed25519.o
+	$(BUILD)/ed25519
+	@echo "Ed25519 and SHA-512 tests passed"
 
 .PHONY: test-tcp
 test-tcp: img
@@ -74,3 +78,7 @@ test-tls: img
 .PHONY: test-ntor
 test-ntor: img
 	$(PYTHON) -B tests/qemu_ntor.py --qemu "$(QEMU)"
+
+.PHONY: test-tor-channel
+test-tor-channel: img
+	$(PYTHON) -B tests/qemu_tor.py --qemu "$(QEMU)"

@@ -6,28 +6,29 @@
 ; TLSPlaintext:
 ;   type    = 0x16 handshake
 ;   version = 0x0301 legacy record version
-;   length  = 0x0074
+;   length  = 0x0072
 ;
 ; Handshake:
 ;   type   = 0x01 ClientHello
-;   length = 0x000070
+;   length = 0x00006E
 ;
 ; ClientHello body length:
 ;   fixed clienthello fields = 43 bytes
 ;   extensions              = 67 bytes
-;   total                   = 112 bytes
+;   total                   = 110 bytes
 
 tls_clienthello_payload:
     ; TLS record header
-    db 016h, 003h, 001h, 000h, 074h
+    db 016h, 003h, 001h, 000h, 072h
 
-    ; Handshake header: ClientHello, length 112
-    db 001h, 000h, 000h, 070h
+    ; Handshake header: ClientHello, length 110
+    db 001h, 000h, 000h, 06Eh
 
     ; legacy_version TLS 1.2
     db 003h, 003h
 
-    ; deterministic 32-byte random for diagnostic tests
+    ; Replaced with fresh entropy before every network ClientHello.
+tls_clienthello_random:
     db 000h, 001h, 002h, 003h, 004h, 005h, 006h, 007h
     db 008h, 009h, 00Ah, 00Bh, 00Ch, 00Dh, 00Eh, 00Fh
     db 010h, 011h, 012h, 013h, 014h, 015h, 016h, 017h
@@ -36,12 +37,9 @@ tls_clienthello_payload:
     ; legacy_session_id length = 0
     db 000h
 
-    ; cipher_suites length = 4
-    ; TLS_CHACHA20_POLY1305_SHA256 = 0x1303
-    ; TLS_AES_128_GCM_SHA256 = 0x1301
-    db 000h, 004h
+    ; Offer only the implemented TLS_CHACHA20_POLY1305_SHA256.
+    db 000h, 002h
     db 013h, 003h
-    db 013h, 001h
 
     ; compression_methods length = 1, null compression
     db 001h
@@ -87,14 +85,11 @@ tls_clienthello_keyshare_public:
 
 tls_clienthello_len equ $ - tls_clienthello_payload
 
-; GhostTLS v0.4a deterministic X25519 client key_share.
-; This is a real X25519 public key generated at runtime from this
-; deterministic private key. RNG-based ephemeral generation comes next.
-tls_client_private_key:
-    db 077h, 007h, 06Dh, 00Ah, 073h, 018h, 0A5h, 07Dh
-    db 03Ch, 016h, 0C1h, 072h, 051h, 0B2h, 066h, 045h
-    db 0DFh, 04Ch, 02Fh, 087h, 0EBh, 0C0h, 099h, 02Ah
-    db 0B1h, 077h, 0FBh, 0A5h, 01Dh, 0B9h, 02Ch, 02Ah
+; Ephemeral per connection, never a public test scalar.
+tls_client_private_key times 32 db 0
+tls_client_ephemeral_ready db 0
+tls_entropy_fail_msg db 'TLS aborted: hardware entropy unavailable',13,0
+tls_bad_shared_msg db 'TLS aborted: invalid key exchange',13,0
 
 tls_client_keyshare_generated_msg db 'client key_share generated',13,0
 tls_shared_secret_derived_msg db 'shared_secret derived',13,0
@@ -105,7 +100,23 @@ tls_shared_secret times 32 db 0
 tls_clienthello_prepare_keyshare:
     pushad
 
-    ; curve25519_private_key = deterministic client private key
+    mov byte [tls_client_ephemeral_ready], 0
+    mov byte [tls_shared_secret_ready], 0
+    mov byte [tls_handshake_secrets_ready], 0
+    mov byte [tls_handshake_key_iv_ready], 0
+    mov dword [tls_serverhello_saved_len], 0
+    mov word [rtl8139_tls_selected_version], 0
+    mov word [rtl8139_tls_selected_group], 0
+    mov word [rtl8139_tls_selected_cipher], 0
+    mov dword [rtl8139_tls_server_key_share_len], 0
+    mov edi, tls_client_private_key
+    mov ecx, 32
+    call rng_secure_fill
+    jc .entropy_fail
+    mov edi, tls_clienthello_random
+    mov ecx, 32
+    call rng_secure_fill
+    jc .entropy_fail
     mov esi, tls_client_private_key
     mov edi, curve25519_private_key
     call curve25519_fe_copy
@@ -122,16 +133,41 @@ tls_clienthello_prepare_keyshare:
     mov edi, tls_clienthello_keyshare_public
     call curve25519_fe_copy
 
+    mov byte [tls_client_ephemeral_ready], 1
     mov esi, tls_client_keyshare_generated_msg
     call pm_print_string
 
     popad
+    clc
+    ret
+.entropy_fail:
+    mov edi, tls_client_private_key
+    xor eax, eax
+    mov ecx, 32
+    cld
+    rep stosb
+    mov esi, tls_entropy_fail_msg
+    call pm_print_string
+    popad
+    stc
     ret
 
 tls_derive_shared_secret:
     pushad
 
-    ; curve25519_private_key = deterministic client private key
+    mov byte [tls_shared_secret_ready], 0
+    cmp byte [tls_client_ephemeral_ready], 1
+    jne .invalid
+    cmp word [rtl8139_tls_selected_version], 0304h
+    jne .invalid
+    cmp word [rtl8139_tls_selected_cipher], 1303h
+    jne .invalid
+    cmp word [rtl8139_tls_selected_group], 001Dh
+    jne .invalid
+    cmp dword [rtl8139_tls_server_key_share_len], 32
+    jne .invalid
+    cmp dword [tls_serverhello_saved_len], 0
+    je .invalid
     mov esi, tls_client_private_key
     mov edi, curve25519_private_key
     call curve25519_fe_copy
@@ -151,10 +187,32 @@ tls_derive_shared_secret:
     mov edi, tls_shared_secret
     call curve25519_fe_copy
 
+    ; RFC 8446: reject an all-zero X25519 result.
+    mov esi, tls_shared_secret
+    mov ecx, 32
+    xor eax, eax
+.check_zero:
+    or al, [esi]
+    inc esi
+    loop .check_zero
+    test al, al
+    jz .invalid
     mov byte [tls_shared_secret_ready], 1
-
     mov esi, tls_shared_secret_derived_msg
     call pm_print_string
-
+    jmp .wipe_private
+.invalid:
+    mov esi, tls_bad_shared_msg
+    call pm_print_string
+.wipe_private:
+    mov byte [tls_client_ephemeral_ready], 0
+    xor eax, eax
+    mov edi, tls_client_private_key
+    mov ecx, 32
+    cld
+    rep stosb
+    mov edi, curve25519_private_key
+    mov ecx, 32
+    rep stosb
     popad
     ret

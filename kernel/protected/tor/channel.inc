@@ -65,7 +65,7 @@ tor_forget_channel:
     mov byte [tor_link_active], 0
     mov dword [tor_rx_used], 0
     mov dword [tor_rx_head], 0
-    ret
+    jmp tor_forget_circuit
 
 tor_status_cmd:
     mov esi, tor_channel_closed_msg
@@ -77,6 +77,11 @@ tor_status_cmd:
     mov esi, tor_channel_open_msg
     call pm_print_string
     movzx eax, byte [tor_link_version]
+    call pm_print_uint32
+    call pm_newline
+    mov esi, tor_channel_hops_msg
+    call pm_print_string
+    mov eax, [tor_hop_count]
     call pm_print_uint32
     jmp pm_newline
 .forget:
@@ -329,7 +334,7 @@ tor_rx_buffer dd 0
 tor_rx_used dd 0
 tor_rx_head dd 0
 tor_rx_reads dd 0
-tor_tx_cell times TOR_FIXED_CELL_LEN db 0
+tor_tx_cell times TOR_FIXED_CELL_LEN + 3 db 0 ; rounded entropy write
 tor_need_pin_msg db 'Configure the relay Ed25519 identity with torpin first',13,0
 tor_pin_usage_msg db 'Usage: torpin ED25519_HEX',13,0
 tor_pin_set_msg db 'Tor relay identity set',13,0
@@ -339,3 +344,4 @@ tor_certs_failure_msg db 'Tor relay CERTS verification failed',13,0
 tor_channel_failure_msg db 'Tor channel setup failed',13,0
 tor_channel_open_msg db 'Tor channel authenticated, link=',0
 tor_channel_closed_msg db 'Tor channel closed',13,0
+tor_channel_hops_msg db 'Tor circuit hops=',0

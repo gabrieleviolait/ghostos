@@ -5,6 +5,8 @@ BOOT=boot/boot.asm
 KERNEL=kernel/kernel.asm
 PYTHON?=python3
 QEMU?=qemu-system-i386
+QEMU_CPU?=max
+TOR_PATH?=
 PAGES=$(wildcard pages/*.GHT)
 GEX_PROGRAMS=$(BUILD)/HELLO.GEX
 IMG=$(BUILD)/$(PROJECT).img
@@ -30,7 +32,7 @@ $(BUILD)/HELLO.GEX: programs/hello_gex.asm | $(BUILD)
 img: $(BUILD) check-img $(GEX_PROGRAMS)
 	nasm -f bin $(BOOT) -o $(BUILD)/boot.bin
 	nasm -f bin -w-label-redef-late $(KERNEL) -o $(BUILD)/kernel.bin
-	$(PYTHON) tools/mkfat12.py $(IMG) $(BUILD)/boot.bin $(BUILD)/kernel.bin $(PAGES) $(GEX_PROGRAMS)
+	$(PYTHON) tools/mkfat12.py $(IMG) $(BUILD)/boot.bin $(BUILD)/kernel.bin $(PAGES) $(GEX_PROGRAMS) $(TOR_PATH)
 	@echo "Created $(IMG)"
 
 iso: img check-iso
@@ -40,7 +42,7 @@ iso: img check-iso
 	@echo "Created $(ISO)"
 
 run: img
-	qemu-system-i386 \
+	$(QEMU) -cpu $(QEMU_CPU) \
 		-drive file=$(IMG),format=raw,if=floppy \
 		-boot a \
 		-vga std \
@@ -48,7 +50,7 @@ run: img
 		-device rtl8139,netdev=n0
 
 run-dump: img
-	qemu-system-i386 \
+	$(QEMU) -cpu $(QEMU_CPU) \
 		-drive file=$(IMG),format=raw,if=floppy \
 		-boot a \
 		-vga std \
@@ -82,3 +84,7 @@ test-ntor: img
 .PHONY: test-tor-channel
 test-tor-channel: img
 	$(PYTHON) -B tests/qemu_tor.py --qemu "$(QEMU)"
+
+.PHONY: test-tor-circuit
+test-tor-circuit: img
+	$(PYTHON) -B tests/qemu_tor_circuit.py --qemu "$(QEMU)"

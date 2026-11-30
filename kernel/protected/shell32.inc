@@ -131,6 +131,10 @@ shell32_loop:
     call pm_starts_with_word
     jc pm_do_torlink
 
+    mov edi, pm_cmd_torstart
+    call pm_starts_with_word
+    jc pm_do_torstart
+
     mov edi, pm_cmd_torstatus
     call pm_starts_with_word
     jc pm_do_torstatus
@@ -790,6 +794,10 @@ pm_do_torpin:
 
 pm_do_torlink:
     call tor_link_cmd
+    jmp shell32_loop
+
+pm_do_torstart:
+    call tor_start_configured_cmd
     jmp shell32_loop
 
 pm_do_torstatus:
@@ -1516,7 +1524,7 @@ pm_help_msg db \
 'RX2: rxkick rxdebug rxreset rxmode rxtest rxstatus',13,\
 'TASK: tasks yield',13,\
 'GHOSTTOR: torrelays torpick torstate torconn torversions ntortest',13,\
-'          torcelltest torpin torlink torstatus torstop',13,\
+'          torcelltest torpin torlink torstart torstatus torstop',13,\
 'FS: ls cat browse run halt',13,0
 pm_version_msg db 'ghost32',13,0
 pm_unknown_msg db '?',13,0
@@ -1562,6 +1570,7 @@ pm_cmd_torstate db 'torstate',0
 pm_cmd_torconn db 'torconn',0
 pm_cmd_torpin db 'torpin',0
 pm_cmd_torlink db 'torlink',0
+pm_cmd_torstart db 'torstart',0
 pm_cmd_torstatus db 'torstatus',0
 pm_cmd_torstop db 'torstop',0
 pm_cmd_ntortest db 'ntortest',0

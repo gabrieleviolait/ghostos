@@ -156,7 +156,7 @@ This branch hardens the unfinished native TLS implementation: hardware-backed ep
 
 QEMU must expose RDRAND to use the new network ClientHello (try `-cpu max` or a compatible accelerated CPU). There is deliberately no deterministic fallback.
 
-The native TLS diagnostic reads and authenticates the TLS 1.3 server records over TCP and checks the server Finished against the handshake transcript. It closes after that check while certificate trust and CertificateVerify remain pending. Client Finished, TLS application traffic, Tor relay identity, directory verification, multi-hop circuits, and terminal HTTP navigation remain unimplemented.
+GhostTLS now completes a TLS 1.3 handshake with an explicitly pinned RSA-2048 leaf certificate using X25519, RSA-PSS-SHA256 and ChaCha20-Poly1305. The QEMU test exchanges an HTTPS request and response with OpenSSL on loopback and checks TLS `close_notify`. Public Web PKI validation, Tor relay authentication, directory verification, multi-hop circuits, and terminal browsing remain pending.
 
 ## Development Status
 
@@ -431,8 +431,19 @@ Run the local TCP regression with QEMU and Python 3.9 or newer. The test starts 
 make test-tcp
 ```
 
-`make test-tls` uses OpenSSL on loopback and a QEMU CPU with RDRAND to
-exercise the guest's TLS 1.3 server-flight diagnostic.
+`make test-tls` uses OpenSSL on loopback and a QEMU CPU with RDRAND. For a manual
+loopback test, give the guest the test server's DER certificate SHA-256 hash
+as 64 hexadecimal digits, then send the request from the protected-mode shell.
+
+```text
+tcpconnect 10.0.2.2 4433
+tlspin SHA256_HEX
+tlshello
+tlsrecv
+tlsget
+```
+
+The `tlsget` diagnostic requests `/` with `Host: ghostos.local` after authenticating the configured leaf certificate.
 
 On Windows, with an image already built and the listener and QEMU both running on Windows:
 

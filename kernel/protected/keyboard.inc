@@ -10,7 +10,7 @@ KEY_DOWN equ 0x83
 KEY_DELETE equ 0x84
 KEY_HOME equ 0x85
 KEY_END equ 0x86
-PM_EDIT_MAX equ 40
+PM_EDIT_MAX equ 72
 PM_HISTORY_COUNT equ 2
 PM_HISTORY_MASK equ 1
 
@@ -86,6 +86,13 @@ pm_read_line:
     mov byte [pm_cmd_buffer], 0
     mov al, [pm_cursor_x]
     mov [pm_line_x], al
+    mov ah, SCREEN_WIDTH - 1
+    sub ah, al
+    cmp ah, PM_EDIT_MAX - 1
+    jbe .limit
+    mov ah, PM_EDIT_MAX - 1
+.limit:
+    mov [pm_line_limit], ah
     mov al, [pm_cursor_y]
     mov [pm_line_y], al
 
@@ -115,7 +122,8 @@ pm_read_line:
     jb .read_key
     cmp al, 126
     ja .read_key
-    cmp byte [pm_line_len], PM_EDIT_MAX-1
+    mov dl, [pm_line_limit]
+    cmp byte [pm_line_len], dl
     jae .read_key
     call pm_line_insert_char
     call pm_line_redraw
@@ -233,11 +241,13 @@ pm_line_redraw:
     mov al, [pm_line_y]
     mov [pm_cursor_y], al
     call pm_update_cursor
-    mov ecx, PM_EDIT_MAX
+    movzx ecx, byte [pm_line_limit]
+    jecxz .set_cursor
     mov al, ' '
 .clear:
     call pm_print_char
     loop .clear
+.set_cursor:
     mov al, [pm_line_x]
     mov [pm_cursor_x], al
     call pm_update_cursor
@@ -250,15 +260,18 @@ pm_line_redraw:
 pm_line_load:
     pushad
     xor ecx, ecx
+    movzx edx, byte [pm_line_limit]
     mov edi, pm_cmd_buffer
 .copy:
+    cmp ecx, edx
+    jae .terminate
     lodsb
     stosb
     cmp al, 0
     je .done
     inc ecx
-    cmp ecx, PM_EDIT_MAX-1
-    jb .copy
+    jmp .copy
+.terminate:
     mov byte [edi], 0
 .done:
     mov [pm_line_len], cl
@@ -452,6 +465,7 @@ pm_kbd_buffer times 32 db 0
 pm_cmd_buffer times CMD_BUFFER_SIZE db 0
 pm_key_value db 0
 pm_line_len db 0
+pm_line_limit db 0
 pm_line_pos db 0
 pm_line_x db 0
 pm_line_y db 0

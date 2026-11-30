@@ -7,9 +7,26 @@ TLS_RECORD_MAX_CIPHERTEXT equ AEAD_OPEN_MAX_CT + 16
 TLS_RECORD_MAX_PLAINTEXT equ 1 << 14
 [BITS 32]
 tls_open_server_handshake_record:
-    pushad
     cmp byte [tls_handshake_key_iv_ready], 1
-    jne .fail
+    jne .not_ready
+    push ebx
+    push ebp
+    mov ebp, tls_server_hs_key
+    mov ebx, tls_server_hs_iv
+    mov byte [tls_open_content_type], 16h
+    call tls_open_record
+    pop ebp
+    pop ebx
+    ret
+.not_ready:
+    stc
+    ret
+
+; As above, with EBP = read key, EBX = IV and tls_open_content_type set.
+tls_open_record:
+    pushad
+    mov [tls_open_desc], ebp
+    mov ebp, ebx
     cmp ecx, 5
     jb .fail
     cmp byte [esi], 17h
@@ -27,13 +44,13 @@ tls_open_server_handshake_record:
     cmp ebx, ecx
     ja .fail
     ; Nonce = static IV XOR padded 64-bit network-order sequence.
-    mov ecx, [tls_server_hs_iv]
+    mov ecx, [ebp]
     mov [tls_open_nonce], ecx
     bswap eax
-    xor eax, [tls_server_hs_iv + 4]
+    xor eax, [ebp + 4]
     mov [tls_open_nonce + 4], eax
     bswap edx
-    xor edx, [tls_server_hs_iv + 8]
+    xor edx, [ebp + 8]
     mov [tls_open_nonce + 8], edx
     mov [tls_open_desc + 8], esi
     add esi, 5
@@ -58,9 +75,13 @@ tls_open_server_handshake_record:
     jz .strip
     cmp ecx, TLS_RECORD_MAX_PLAINTEXT
     ja .bad_inner
-    cmp edx, 16h
+    cmp dl, [tls_open_content_type]
     je .ok
     cmp edx, 15h
+    je .ok
+    cmp byte [tls_open_content_type], 17h
+    jne .bad_inner
+    cmp edx, 16h                   ; post-handshake messages
     jne .bad_inner
 .ok:
     mov [esp + 28], ecx
@@ -79,5 +100,6 @@ tls_open_server_handshake_record:
     ret
 
 tls_open_nonce times 12 db 0
+tls_open_content_type db 0
 tls_open_desc:
-    dd tls_server_hs_key, tls_open_nonce, 0, 5, 0, 0, 0, 0
+    dd 0, tls_open_nonce, 0, 5, 0, 0, 0, 0

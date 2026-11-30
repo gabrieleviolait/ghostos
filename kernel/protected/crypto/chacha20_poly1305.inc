@@ -265,29 +265,9 @@ aead_open:
     mov ebp, esi
     cmp dword [ebp + 20], AEAD_OPEN_MAX_CT
     ja .fail
-    ; Poly1305 input: AAD, pad16, ciphertext, pad16, two LE64 lengths.
-    mov esi, [ebp]
-    mov edx, [ebp + 4]
-    xor eax, eax
-    mov edi, aead_open_block
-    call chacha20_block
-    mov esi, aead_open_block
-    call poly1305_init
-    mov edx, [ebp + 8]
-    mov ebx, [ebp + 12]
-    mov [aead_open_lengths], ebx
-    mov ecx, 1
-    call poly1305_update_blocks
     mov edx, [ebp + 16]
-    mov ebx, [ebp + 20]
-    mov [aead_open_lengths + 8], ebx
-    call poly1305_update_blocks
-    mov edx, aead_open_lengths
-    mov ebx, 16
-    xor ecx, ecx
-    call poly1305_update_blocks
     mov edi, aead_open_tag
-    call poly1305_final
+    call aead_tag
     ; Compare all 16 bytes without early exit.
     mov esi, [ebp + 24]
     mov edi, aead_open_tag
@@ -302,12 +282,75 @@ aead_open:
     loop .compare
     test al, al
     jnz .fail
-    ; Authenticated: decrypt with counters starting at 1.
+    call aead_xor
+    call aead_open_clear
+    popad
+    clc
+    ret
+.fail:
+    call aead_open_clear
+    popad
+    stc
+    ret
+
+; Same descriptor as aead_open, with plaintext at +16, output ciphertext
+; at +28, and a writable 16-byte tag at +24.
+aead_seal:
+    pushad
+    cld
+    mov ebp, esi
+    cmp dword [ebp + 20], AEAD_OPEN_MAX_CT
+    ja .fail
+    call aead_xor
+    mov edx, [ebp + 28]
+    mov edi, [ebp + 24]
+    call aead_tag
+    call aead_open_clear
+    popad
+    clc
+    ret
+.fail:
+    popad
+    stc
+    ret
+
+; Poly1305 input: AAD, pad16, ciphertext (EDX), pad16, two LE64 lengths.
+; EDI is the tag destination.
+aead_tag:
+    push edx
+    push edi
+    mov esi, [ebp]
+    mov edx, [ebp + 4]
+    xor eax, eax
+    mov edi, aead_open_block
+    call chacha20_block
+    mov esi, aead_open_block
+    call poly1305_init
+    mov edx, [ebp + 8]
+    mov ebx, [ebp + 12]
+    mov [aead_open_lengths], ebx
+    mov ecx, 1
+    call poly1305_update_blocks
+    mov edx, [esp + 4]
+    mov ebx, [ebp + 20]
+    mov [aead_open_lengths + 8], ebx
+    call poly1305_update_blocks
+    mov edx, aead_open_lengths
+    mov ebx, 16
+    xor ecx, ecx
+    call poly1305_update_blocks
+    pop edi
+    pop edx
+    call poly1305_final
+    ret
+
+; Encrypt/decrypt with counters starting at 1.
+aead_xor:
     xor ebx, ebx
     mov dword [aead_open_counter], 1
 .next:
     cmp ebx, [ebp + 20]
-    jae .ok
+    jae .done
     mov esi, [ebp]
     mov edx, [ebp + 4]
     mov eax, [aead_open_counter]
@@ -334,15 +377,7 @@ aead_open:
     loop .xor
     inc dword [aead_open_counter]
     jmp .next
-.ok:
-    call aead_open_clear
-    popad
-    clc
-    ret
-.fail:
-    call aead_open_clear
-    popad
-    stc
+.done:
     ret
 
 aead_open_clear:

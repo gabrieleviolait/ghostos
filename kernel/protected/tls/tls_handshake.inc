@@ -1,11 +1,12 @@
 ; TLS 1.3 server flight over the GhostNet byte stream.
-; The diagnostic verifies record tags and Finished. CertificateVerify and
-; certificate trust must succeed before sending a client Finished.
+; CertificateVerify and a trusted certificate pin are required before
+; sending a client Finished and enabling application records.
 
 TLS_PHASE_SERVER_HELLO equ 0
 TLS_PHASE_ENCRYPTED_EXTENSIONS equ 1
 TLS_PHASE_FINISHED equ 4
 TLS_PHASE_STOPPED equ 5
+TLS_PHASE_APPLICATION equ 6
 TLS_WIRE_CAP equ TLS_RECORD_MAX_CIPHERTEXT + 5
 TLS_TRANSCRIPT_CAP equ 65536
 
@@ -26,6 +27,8 @@ tls_cancel_peer_flight:
     mov byte [tls_shared_secret_ready], 0
     mov byte [tls_handshake_secrets_ready], 0
     mov byte [tls_handshake_key_iv_ready], 0
+    mov byte [tls_pin_ready], 0
+    mov dword [tls_certificate_modulus], 0
     mov dword [tls_serverhello_saved_len], 0
     xor eax, eax
     cld
@@ -41,13 +44,16 @@ tls_cancel_peer_flight:
     mov edi, tls_client_hs_key
     mov ecx, 30                    ; both record keys, IVs and IV scratch
     rep stosd
+    mov edi, tls_application_material
+    mov ecx, (tls_application_material_end - tls_application_material) / 4
+    rep stosd
     popad
     ret
 
 tls_receive_server_flight:
     pushad
     cmp byte [tls_peer_phase], TLS_PHASE_STOPPED
-    je .done
+    jae .done
     cmp byte [tls_client_ephemeral_ready], 1
     je .reserve
     cmp byte [tls_handshake_key_iv_ready], 1
@@ -95,6 +101,7 @@ tls_receive_server_flight:
     jc .invalid
     cmp byte [tls_peer_phase], TLS_PHASE_STOPPED
     je .stop
+    ja .done
     jmp .continue
 .compat_ccs:
     cmp byte [tls_peer_phase], TLS_PHASE_SERVER_HELLO
@@ -320,6 +327,27 @@ tls_process_server_messages:
     jne .invalid
     cmp edi, TLS_PHASE_FINISHED
     je .finished
+    cmp edi, TLS_PHASE_ENCRYPTED_EXTENSIONS
+    jne .maybe_authenticate
+    call tls_check_encrypted_extensions
+    jc .invalid
+.maybe_authenticate:
+    cmp byte [tls_pin_ready], 1
+    jne .record_message
+    cmp edi, 2
+    jne .maybe_cv
+    call tls_check_pinned_certificate
+    jnc .record_message
+    mov esi, tls_pin_mismatch_msg
+    jmp .verification_failed
+.maybe_cv:
+    cmp edi, 3
+    jne .record_message
+    call tls_check_certificate_verify
+    jnc .record_message
+    mov esi, tls_bad_signature_msg
+    jmp .verification_failed
+.record_message:
     add [tls_handshake_offset], eax
     inc byte [tls_peer_phase]
     mov esi, [tls_server_message_names + edi * 4 - 4]
@@ -336,11 +364,62 @@ tls_process_server_messages:
     jc .invalid
     mov esi, tls_server_finished_msg
     call pm_print_string
+    cmp byte [tls_pin_ready], 1
+    je .send_finished
+    mov esi, tls_unverified_msg
+    call pm_print_string
     mov byte [tls_peer_phase], TLS_PHASE_STOPPED
 .waiting:
     clc
     ret
+.send_finished:
+    call tls_finish_client
+    jc .invalid
+    mov byte [tls_peer_phase], TLS_PHASE_APPLICATION
+    mov esi, tls_connected_msg
+    call pm_print_string
+    jmp .waiting
+.verification_failed:
+    call pm_print_string
 .invalid:
+    stc
+    ret
+
+; The only EncryptedExtensions entry applicable to this ClientHello is
+; supported_groups. An empty extension list is valid as well.
+tls_check_encrypted_extensions:
+    pushad
+    cmp eax, 6
+    jb .fail
+    sub eax, 6
+    movzx ecx, word [esi + 4]
+    xchg cl, ch
+    cmp eax, ecx
+    jne .fail
+    test ecx, ecx
+    jz .valid
+    cmp ecx, 8
+    jb .fail
+    test cl, 1
+    jnz .fail
+    cmp word [esi + 6], 0A00h
+    jne .fail
+    movzx eax, word [esi + 8]
+    xchg al, ah
+    sub ecx, 4
+    cmp ecx, eax
+    jne .fail
+    movzx eax, word [esi + 10]
+    xchg al, ah
+    sub ecx, 2
+    cmp ecx, eax
+    jne .fail
+.valid:
+    popad
+    clc
+    ret
+.fail:
+    popad
     stc
     ret
 
@@ -348,21 +427,9 @@ tls_process_server_messages:
 tls_verify_server_finished:
     pushad
     push esi
-    mov esi, [tls_transcript]
-    mov edi, tls_transcript_hash
-    call sha256_hash_buffer
     mov esi, tls_server_hs_traffic_secret
-    mov edx, tls_label_finished
-    mov ebx, 8
-    xor ecx, ecx
-    mov edi, tls_finished_key
-    call tls_hkdf_expand_label_32
-    mov esi, tls_finished_key
-    mov ecx, 32
-    mov edx, tls_transcript_hash
-    mov ebx, 32
     mov edi, tls_verify_data
-    call hmac_sha256_hash
+    call tls_make_finished
     pop esi
     mov edi, tls_verify_data
     xor edx, edx
@@ -374,10 +441,39 @@ tls_verify_server_finished:
     inc edi
     loop .compare
     xor eax, eax
-    mov edi, tls_finished_key
-    mov ecx, 16
-    rep stosd                     ; erase finished_key and expected verify_data
+    mov edi, tls_verify_data
+    mov ecx, 8
+    rep stosd
     neg dl                        ; CF iff any byte differed
+    popad
+    ret
+
+; ESI = handshake traffic secret, ECX = transcript prefix length.
+; EDI = destination for the 32-byte Finished verify_data.
+tls_make_finished:
+    pushad
+    push esi
+    push edi
+    mov esi, [tls_transcript]
+    mov edi, tls_transcript_hash
+    call sha256_hash_buffer
+    mov esi, [esp + 4]
+    mov edx, tls_label_finished
+    mov ebx, 8
+    xor ecx, ecx
+    mov edi, tls_finished_key
+    call tls_hkdf_expand_label_32
+    mov esi, tls_finished_key
+    mov ecx, 32
+    mov edx, tls_transcript_hash
+    mov ebx, 32
+    pop edi
+    call hmac_sha256_hash
+    pop esi
+    xor eax, eax
+    mov edi, tls_finished_key
+    mov ecx, 8
+    rep stosd
     popad
     ret
 
@@ -400,7 +496,11 @@ tls_server_message_names dd tls_ee_msg, tls_certificate_msg, tls_certificate_ver
 tls_ee_msg db 'TLS EncryptedExtensions opened',13,0
 tls_certificate_msg db 'TLS Certificate opened',13,0
 tls_certificate_verify_msg db 'TLS CertificateVerify opened',13,0
-tls_server_finished_msg db 'TLS server Finished verified',13,'TLS peer identity unverified',13,0
+tls_server_finished_msg db 'TLS server Finished verified',13,0
+tls_unverified_msg db 'TLS peer identity unverified',13,0
+tls_pin_mismatch_msg db 'TLS certificate pin mismatch or unsupported certificate',13,0
+tls_bad_signature_msg db 'TLS CertificateVerify signature rejected',13,0
+tls_connected_msg db 'TLS established with pinned peer',13,0
 tls_server_record_bad_msg db 'TLS rejected encrypted server record',13,0
 tls_server_flight_invalid_msg db 'TLS rejected incomplete or invalid server flight',13,0
 tls_server_flight_memory_msg db 'TLS workspace allocation failed',13,0

@@ -2,6 +2,7 @@
 """Exercise the native server-flight diagnostic against OpenSSL in QEMU."""
 
 import argparse
+import hashlib
 import socket
 import ssl
 import subprocess
@@ -38,7 +39,7 @@ def handshake_flight(peer, context):
             tls.do_handshake()
         except ssl.SSLWantReadError:
             if outgoing.pending:
-                return outgoing.read()
+                return tls, incoming, outgoing, outgoing.read()
 
 
 def split_server_hello(flight, corrupt):
@@ -66,8 +67,18 @@ def split_server_hello(flight, corrupt):
     return wire + suffix, max(size for _, _, size in records)
 
 
-def run_case(args, context, corrupt):
-    capture = args.capture.with_stem(args.capture.stem + '-bad-tag') if corrupt else args.capture
+def drive_tls(peer, incoming, operation):
+    while True:
+        try:
+            return operation()
+        except ssl.SSLWantReadError:
+            data = peer.recv(4096)
+            assert data, 'Peer closed before TLS operation completed'
+            incoming.write(data)
+
+
+def run_case(args, context, pin, case):
+    capture = args.capture if case == 'pinned' else args.capture.with_stem(f'{args.capture.stem}-{case}')
     with socket.create_server(('127.0.0.1', 0)) as server, Qemu(args.qemu, args.image, capture, cpu='max') as guest:
         server.settimeout(8)
         guest.boot_shell()
@@ -76,18 +87,44 @@ def run_case(args, context, corrupt):
         peer, _ = server.accept()
         with peer:
             peer.settimeout(8)
+            if case in ('pinned', 'wrong-pin'):
+                fingerprint = pin if case == 'pinned' else '0' * 64
+                guest.type_line(f'tlspin {fingerprint}')
+                guest.wait_screen('TLS certificate pin set')
             guest.type_line('tlshello')
             guest.wait_screen('TLS ClientHello sent')
-            flight, max_record = split_server_hello(handshake_flight(peer, context), corrupt)
+            tls, incoming, outgoing, flight = handshake_flight(peer, context)
+            flight, max_record = split_server_hello(flight, case == 'bad-tag')
             assert max_record >= 16384, max_record
             guest.type_line('tlsrecv')
             peer.sendall(flight)
-            if corrupt:
+            if case == 'bad-tag':
                 screen = guest.wait_screen('TLS rejected encrypted server record')
                 assert 'TLS EncryptedExtensions opened' not in screen
-            else:
+            elif case == 'wrong-pin':
+                screen = guest.wait_screen('TLS certificate pin mismatch')
+                assert 'TLS established with pinned peer' not in screen
+            elif case == 'no-pin':
                 screen = guest.wait_screen('TLS peer identity unverified')
                 assert 'TLS server Finished verified' in screen
+            else:
+                guest.wait_screen('TLS established with pinned peer')
+                drive_tls(peer, incoming, tls.do_handshake)
+                assert tls.cipher()[0] == 'TLS_CHACHA20_POLY1305_SHA256'
+                peer.sendall(outgoing.read())  # any NewSessionTicket records
+                guest.type_line('tlsget')
+                request = drive_tls(peer, incoming, tls.read)
+                assert request == b'GET / HTTP/1.0\r\nHost: ghostos.local\r\n\r\n', request
+                tls.write(b'HTTP/1.0 200 OK\r\nContent-Length: 17\r\n\r\n')
+                tls.write(b'ghostos-tls-works')
+                try:
+                    tls.unwrap()
+                except ssl.SSLWantReadError:
+                    pass
+                peer.sendall(outgoing.read())
+                screen = guest.wait_screen('TLS close_notify received')
+                assert 'HTTP/1.0 200 OK' in screen and 'ghostos-tls-works' in screen
+                drive_tls(peer, incoming, tls.unwrap)
             guest.type_line('tcpstat')
             guest.wait_screen('state=CLOSED')
 
@@ -106,13 +143,19 @@ def main():
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     if args.cert:
-        context.load_cert_chain(args.cert, args.key)
+        pin = load_certificate(context, args.cert, args.key)
     else:
         with tempfile.TemporaryDirectory() as tmp:
-            context.load_cert_chain(*make_certificate(Path(tmp)))
-    run_case(args, context, corrupt=False)
-    run_case(args, context, corrupt=True)
-    print(f'GhostOS QEMU TLS 1.3 server flight, Finished and bad-tag rejection passed ({args.capture})')
+            pin = load_certificate(context, *make_certificate(Path(tmp)))
+    for case in ('pinned', 'wrong-pin', 'no-pin', 'bad-tag'):
+        run_case(args, context, pin, case)
+    print(f'GhostOS QEMU pinned TLS 1.3 handshake, HTTPS and rejection tests passed ({args.capture})')
+
+
+def load_certificate(context, cert, key):
+    context.load_cert_chain(cert, key)
+    leaf = ssl.PEM_cert_to_DER_cert(cert.read_text(encoding='ascii'))
+    return hashlib.sha256(leaf).hexdigest()
 
 
 if __name__ == '__main__':

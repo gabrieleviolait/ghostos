@@ -15,9 +15,12 @@ not claimed yet.
   records up to the TLS 1.3 wire limit. Invalid tags are rejected before
   plaintext is exposed. The server-flight diagnostic reassembles handshake
   messages across record boundaries and verifies the server Finished.
+- TLS validates the configured SHA-256 leaf pin and RSA-PSS CertificateVerify,
+  sends the encrypted client Finished, and exchanges application records.
 - `make test-tls` drives the guest over QMP and uses an OpenSSL loopback server.
-  It checks a split ServerHello, a certificate spanning records, successful
-  server Finished verification, and rejection of a modified AEAD tag.
+  It checks a split ServerHello, a certificate spanning records, a pinned
+  HTTPS round trip with `close_notify`, and rejection for an incorrect or
+  missing pin or a modified AEAD tag.
 - Assembly test harness: RFC 8439 ciphertext/tag, tamper rejection,
   TLS sequence nonce, padding, truncated record, wrong sequence and bad tag.
 
@@ -34,9 +37,10 @@ The reserved kernel region is now 224 sectors (BPB 225 reserved sectors); the bo
    unacknowledged data, and exposes a bounded ordered byte stream. It discards
    gaps and requests retransmission with cumulative ACKs. `make test-tcp`
    verifies local HTTP, SYN retries, timeout, RST and passive FIN close in QEMU.
-2. Verify certificate trust and the server CertificateVerify signature. The
-   diagnostic currently closes after checking the server Finished. Client
-   Finished and application traffic remain pending.
+2. Add public Web PKI and hostname validation for HTTPS destinations. The
+   pinned TLS client supports one RSA-2048 leaf, an explicit DER fingerprint,
+   and ChaCha20-Poly1305. It does not support certificate chains, KeyUpdate,
+   or connection resumption.
 3. Tor TLS channel handshake with VERSIONS, CERTS, AUTH_CHALLENGE and NETINFO;
    verify relay identities, not merely IP addresses.
 4. Authenticated directory consensus and descriptors with freshness checks.
@@ -55,4 +59,5 @@ The current `torconn` and `torversions` are debug-only.
 
 References include [the Tor protocol specification](https://spec.torproject.org/tor-spec/),
 [RFC 9293 for TCP](https://www.rfc-editor.org/rfc/rfc9293), and
-[RFC 9846 for TLS 1.3](https://www.rfc-editor.org/rfc/rfc9846.html).
+[RFC 9846 for TLS 1.3](https://www.rfc-editor.org/rfc/rfc9846.html), and
+[RFC 8017 for RSA-PSS](https://www.rfc-editor.org/rfc/rfc8017.html).

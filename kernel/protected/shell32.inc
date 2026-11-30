@@ -273,6 +273,14 @@ shell32_loop:
     call pm_starts_with_word
     jc pm_do_tlsrecv
 
+    mov edi, pm_cmd_tlspin
+    call pm_starts_with_word
+    jc pm_do_tlspin
+
+    mov edi, pm_cmd_tlsget
+    call pm_starts_with_word
+    jc pm_do_tlsget
+
     mov edi, pm_cmd_tlssecrets
     call pm_starts_with_word
     jc pm_do_tlssecrets
@@ -1182,8 +1190,15 @@ pm_do_tlsrecv:
     jmp shell32_loop
 
 pm_do_tlssecrets:
-    call tls_derive_shared_secret
-    call tls_derive_handshake_secrets
+    call rtl8139_print_tls_selected_cipher_summary
+    jmp shell32_loop
+
+pm_do_tlspin:
+    call tls_set_certificate_pin
+    jmp shell32_loop
+
+pm_do_tlsget:
+    call tls_get_loopback
     jmp shell32_loop
 
 pm_do_tlstest:
@@ -1439,7 +1454,7 @@ pm_help_msg db \
 'MEM: mem heapinfo memmap pages',13,\
 'CRYPTO: sha256test hmacsha256test hkdfsha256test chacha20test poly1305test aeadmactest aeaddecrypttest',13,\
 'CRYPTO2: rngtest rfc7748test',13,\
-'TLS: tlsscheduletest tlshello tlsrecv tlssecrets tlstest',13,\
+'TLS: tlsscheduletest tlspin tlshello tlsrecv tlsget tlstest',13,\
 'PCI: lspci netdev regs stack uptime panic',13,\
 'NET: netup netstat netdiag netbar netreset netclear',13,\
 'MAC: mac setmac randommac',13,\
@@ -1529,6 +1544,8 @@ pm_cmd_tcpconnect db 'tcpconnect',0
 pm_cmd_tcpget db 'tcpget',0
 pm_cmd_tlshello db 'tlshello',0
 pm_cmd_tlsrecv db 'tlsrecv',0
+pm_cmd_tlspin db 'tlspin',0
+pm_cmd_tlsget db 'tlsget',0
 pm_cmd_tlssecrets db 'tlssecrets',0
 pm_cmd_tlstest db 'tlstest',0
 pm_cmd_tcprecv db 'tcprecv',0

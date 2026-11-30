@@ -132,6 +132,8 @@ rtl8139_tcp_last_dst_port dw 0
 rtl8139_tcp_last_flags db 0
 rtl8139_tcp_last_seq dd 0
 rtl8139_tcp_last_ack dd 0
+rtl8139_tcp_connect_started dd 0
+rtl8139_tcp_rst_count dd 0
 rtl8139_pingtest_tsd dd 0
 rtl8139_pingtest_isr dw 0
 rtl8139_arp_wait_first dd 0
@@ -425,8 +427,10 @@ align 16, db 0
 rtl8139_tx_buffer:
 times 2048 db 0
 
+; IPv4 pseudo-header + TCP header + largest Ethernet payload.
+RTL8139_TCP_CHECKSUM_CAP equ 1536
 rtl8139_tcp_checksum_buffer:
-times 64 db 0
+times RTL8139_TCP_CHECKSUM_CAP db 0
 
 align 256, db 0
 rtl8139_rx_buffer:
@@ -779,8 +783,21 @@ rtl8139_tcpconnect_cmd:
     cmp byte [rtl8139_gateway_mac_known], 1
     jne .no_arp
 
+    ; Start a fresh diagnostic flow instead of reusing the old 4-tuple.
+    inc word [rtl8139_tcp_src_port]
+    cmp word [rtl8139_tcp_src_port], 49152
+    jae .source_ready
+    mov word [rtl8139_tcp_src_port], 49152
+.source_ready:
+    mov eax, [pm_system_ticks]
+    xor eax, [rtl8139_tcp_seq]
+    add eax, 09E3779B9h
+    mov [rtl8139_tcp_seq], eax
     mov byte [rtl8139_tcp_state], TCP_STATE_SYN_SENT
     mov dword [rtl8139_tcp_synack_count], 0
+    mov dword [rtl8139_tcp_rst_count], 0
+    mov word [rtl8139_tcp_last_payload_len], 0
+    mov word [rtl8139_tcp_last_payload_wire_len], 0
     call rtl8139_build_tcp_syn
     call rtl8139_tx_submit_current_quiet
     inc dword [rtl8139_tcp_tx_count]
@@ -788,17 +805,36 @@ rtl8139_tcpconnect_cmd:
     mov esi, rtl8139_tcp_syn_sent_msg
     call pm_print_string
 
-    mov ecx, 20
+    ; BIOS PIT ticks (~18.2 Hz): allow real wall-clock time for QEMU
+    ; user networking/host TCP. ROK is sticky, not a new-packet event.
+    mov eax, [pm_system_ticks]
+    mov [rtl8139_tcp_connect_started], eax
 .poll:
-    push ecx
-    call rtl8139_wait_for_rx_activity
     call rtl8139_rx_process_packet_quiet
-    pop ecx
     cmp dword [rtl8139_tcp_synack_count], 0
     jne .synack
-    loop .poll
-
-    mov esi, rtl8139_tcp_syn_wait_msg
+    cmp dword [rtl8139_tcp_rst_count], 0
+    jne .refused
+    mov eax, [pm_system_ticks]
+    sub eax, [rtl8139_tcp_connect_started]
+    cmp eax, 100
+    jae .timeout
+    ; Drain queued frames before sleeping until next timer interrupt.
+    mov dx, [rtl8139_io_base]
+    add dx, RTL8139_CR
+    in al, dx
+    test al, RTL8139_CR_BUFE
+    jz .poll
+    hlt
+    jmp .poll
+.timeout:
+    mov byte [rtl8139_tcp_state], TCP_STATE_CLOSED
+    mov esi, rtl8139_tcp_timeout_msg
+    call pm_print_string
+    ret
+.refused:
+    mov byte [rtl8139_tcp_state], TCP_STATE_CLOSED
+    mov esi, rtl8139_tcp_refused_msg
     call pm_print_string
     ret
 
@@ -1825,7 +1861,7 @@ rtl8139_finish_tcp_checksum:
     pushad
 
     mov edi, rtl8139_tcp_checksum_buffer
-    mov ecx, 64
+    mov ecx, RTL8139_TCP_CHECKSUM_CAP
     xor eax, eax
     rep stosb
 
@@ -1873,7 +1909,7 @@ rtl8139_finish_tcp_checksum_payload:
     pushad
 
     mov edi, rtl8139_tcp_checksum_buffer
-    mov ecx, 64
+    mov ecx, RTL8139_TCP_CHECKSUM_CAP
     xor eax, eax
     rep stosb
 
@@ -1927,7 +1963,7 @@ rtl8139_finish_tcp_checksum_tls_clienthello:
     pushad
 
     mov edi, rtl8139_tcp_checksum_buffer
-    mov ecx, 64
+    mov ecx, RTL8139_TCP_CHECKSUM_CAP
     xor eax, eax
     rep stosb
 
@@ -5043,7 +5079,48 @@ rtl8139_rx_parse_current:
 rtl8139_rx_record_tcp_current:
     pushad
 
+    ; Fixed 20-byte IPv4 header only, no fragmented TCP datagrams.
+    mov ebx, [rtl8139_rx_offset]
+    movzx ecx, word [rtl8139_rx_buffer + ebx + 2]
+    cmp ecx, 58
+    jb .done
+    sub ecx, 18                 ; Ethernet header + FCS
+    cmp byte [esi + 14], 45h
+    jne .done
     cmp byte [esi + 23], 06h
+    jne .done
+    test byte [esi + 20], 3Fh
+    jnz .done
+    cmp byte [esi + 21], 0
+    jne .done
+    movzx eax, byte [esi + 16]
+    shl eax, 8
+    mov al, [esi + 17]
+    cmp eax, 40
+    jb .done
+    cmp eax, ecx
+    ja .done
+    movzx ecx, byte [esi + 46]
+    shr ecx, 4
+    shl ecx, 2
+    cmp ecx, 20
+    jb .done
+    sub eax, 20
+    cmp ecx, eax
+    ja .done
+    mov eax, [esi + 26]
+    cmp eax, [rtl8139_tcp_dst_ip]
+    jne .done
+    mov eax, [esi + 30]
+    cmp eax, [rtl8139_local_ip]
+    jne .done
+    mov ax, [esi + 34]
+    xchg al, ah
+    cmp ax, [rtl8139_tcp_dst_port]
+    jne .done
+    mov ax, [esi + 36]
+    xchg al, ah
+    cmp ax, [rtl8139_tcp_src_port]
     jne .done
 
     mov al, [esi + 26]
@@ -5140,10 +5217,9 @@ rtl8139_rx_record_tcp_current:
     ; Store real TCP payload length for ACK calculation.
     mov [rtl8139_tcp_last_payload_wire_len], ax
 
-    ; Limit stored payload to 383 bytes and NUL terminate.
-    cmp eax, 383
-    jbe .payload_len_ok
-    mov eax, 383
+    ; Store a full standard Ethernet TCP segment, not a truncated prefix.
+    cmp eax, 1460
+    ja .done
 
 .payload_len_ok:
     mov [rtl8139_tcp_last_payload_len], ax
@@ -5173,12 +5249,22 @@ rtl8139_rx_record_tcp_current:
     pop esi
 
 .check_synack:
+    cmp byte [rtl8139_tcp_state], TCP_STATE_SYN_SENT
+    jne .done
+    mov eax, [rtl8139_tcp_seq]
+    inc eax
+    cmp eax, [rtl8139_tcp_last_ack]
+    jne .done
     mov al, [rtl8139_tcp_last_flags]
+    test al, 04h
+    jnz .rst
     and al, 12h
     cmp al, 12h
     jne .done
-
     inc dword [rtl8139_tcp_synack_count]
+    jmp .done
+.rst:
+    inc dword [rtl8139_tcp_rst_count]
 
 .done:
     popad
@@ -5734,7 +5820,7 @@ rtl8139_print_tls_payload_info:
     add edi, eax
 
     ; avoid runaway if malformed zero/huge length wraps weirdly
-    cmp edi, 383
+    cmp edi, 1460
     jae .done
 
     jmp .next_record
@@ -5995,7 +6081,7 @@ rtl8139_tcp_payload_len_msg db 'payload_len=',0
 rtl8139_tcprecv_msg db 'TCP RX data',13,0
 rtl8139_tcprecv_len_msg db 'len=',0
 rtl8139_tcprecv_none_msg db 'TCP RX data: none',13,0
-rtl8139_tcp_payload_buffer times 384 db 0
+rtl8139_tcp_payload_buffer times 1461 db 0
 
 ; TCP data ACK messages
 rtl8139_tcp_data_ack_tx_msg db 'data_ack_tx=',0
@@ -6080,3 +6166,6 @@ rtl8139_tls_server_pubkey times 32 db 0
 tls_serverhello_saved_len dd 0
 tls_serverhello_candidate_len dd 0
 tls_serverhello_saved times 384 db 0
+
+rtl8139_tcp_timeout_msg db 'TCP timeout: no SYN-ACK (check host listener / capture)',13,0
+rtl8139_tcp_refused_msg db 'TCP refused: RST received',13,0

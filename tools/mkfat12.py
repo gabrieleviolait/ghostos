@@ -16,7 +16,7 @@ from pathlib import Path
 BYTES_PER_SECTOR = 512
 TOTAL_SECTORS = 2880
 SECTORS_PER_CLUSTER = 1
-KERNEL_SECTORS = 180
+KERNEL_SECTORS = 224
 RESERVED_SECTORS = 1 + KERNEL_SECTORS
 FATS = 2
 ROOT_ENTRIES = 224
@@ -99,6 +99,8 @@ def main(argv: list[str]) -> int:
     kernel = kernel_path.read_bytes()
     if len(boot) != BYTES_PER_SECTOR:
         raise SystemExit("boot.bin must be exactly 512 bytes")
+    if int.from_bytes(boot[14:16], "little") != RESERVED_SECTORS:
+        raise SystemExit("boot BPB reserved-sector count disagrees with image layout")
     if len(kernel) > KERNEL_SECTORS * BYTES_PER_SECTOR:
         raise SystemExit(f"kernel.bin is larger than {KERNEL_SECTORS} sectors")
 

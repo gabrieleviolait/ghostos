@@ -20,6 +20,8 @@ Build and test on Linux: `make img && make test-crypto`.
 The harness directly executes the kernel Assembly routines as a Linux
 i386 ELF; it does not boot the OS or contact a real Tor relay.
 
+The reserved kernel region is now 224 sectors (BPB 225 reserved sectors); the bootloader relocates to 0x37C00 rather than into the kernel load range. The image builder checks the BPB for layout drift.
+
 ## Required before declaring the browser functional
 
 1. TCP stream reassembly, peer/sequence/checksum validation, retransmission,

@@ -12,3 +12,4 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y nasm binutils
       - run: make img
       - run: make test-crypto
+        if: always()

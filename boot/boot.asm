@@ -11,7 +11,7 @@
 OEMLabel            db 'GHOSTOS '
 BytesPerSector      dw 512
 SectorsPerCluster   db 1
-ReservedSectors     dw 181
+ReservedSectors     dw 225
 NumberOfFATs        db 2
 RootEntries         dw 224
 TotalSectors16      dw 2880
@@ -28,14 +28,14 @@ VolumeID            dd 0x20260525
 VolumeLabel         db 'GHOST OS   '
 FileSystemType      db 'FAT12   '
 
-RELOC_SEG              equ 0x1000      ; 0x1000:0x7C00 = physical 0x17C00
+RELOC_SEG              equ 0x3000      ; 0x3000:0x7C00 = physical 0x37C00
 BOOT_STACK_SEG         equ 0x2000
 BOOT_STACK_TOP         equ 0xF000
 
 KERNEL_SEG             equ 0x0000
 KERNEL_OFFSET          equ 0x1000
 KERNEL_LBA             equ 1
-KERNEL_SECTORS         equ 180
+KERNEL_SECTORS         equ 224
 
 SECTORS_PER_TRACK      equ 18
 HEADS                  equ 2

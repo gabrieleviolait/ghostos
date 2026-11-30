@@ -76,10 +76,10 @@ rng_test_msg db 'GhostCrypto RNG test',13,0
 rng_secure_fill:
     pushad
     cld
-    test ecx, 3
-    jnz .fail
     mov esi, ecx
     mov ebp, edi
+    test ecx, 3
+    jnz .erase
     mov eax, 1
     cpuid
     bt ecx, 30

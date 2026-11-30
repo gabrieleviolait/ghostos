@@ -150,6 +150,14 @@ Implemented:
 
 ---
 
+## GhostTor native foundations (experimental branch)
+
+This branch hardens the unfinished native TLS implementation: hardware-backed ephemeral X25519 keys, corrected ClientHello/ServerHello transcript framing, rejection of all-zero shared secrets, and a bounded ChaCha20-Poly1305 authenticated record opener. `aeaddecrypttest` now tests valid RFC 8439 ciphertext and rejects a modified tag without exposing plaintext. The old diagnostic RNG is not suitable for network cryptography.
+
+QEMU must expose RDRAND to use the new network ClientHello (try `-cpu max` or a compatible accelerated CPU). There is deliberately no deterministic fallback.
+
+The record opener is not wired to a reassembled TCP stream yet. Tor relay identity verification, TLS Finished, application traffic, directory verification, multi-hop circuits, and terminal HTTP navigation remain unimplemented. **This branch is not a functional Tor client or anonymity system.**
+
 ## Development Status
 
 GhostOS is currently in an experimental phase.

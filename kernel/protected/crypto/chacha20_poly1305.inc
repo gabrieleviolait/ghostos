@@ -1,6 +1,6 @@
 ; ============================================================
 ; GhostCrypto - ChaCha20-Poly1305 AEAD MAC construction
-; RFC 8439 section 2.8.2 MAC/tag test only.
+; RFC 8439 section 2.8.2 MAC/tag tests and bounded authenticated open.
 ; ============================================================
 
 [BITS 32]
@@ -52,20 +52,48 @@ aeadmactest:
 aeaddecrypttest:
     pushad
 
-    call aead_decrypt_test_ciphertext
-
-    mov esi, aead_mac_input
+    mov esi, aead_open_test_descriptor
+    call aead_open
+    jc .fail
+    mov esi, aead_open_test_plaintext
     mov edi, aead_decrypt_expected_plaintext
     mov ecx, AEAD_MAC_TEST_CT_LEN
     call poly1305_memcmp
 
     cmp eax, 1
-    je .pass
+    je .tamper
 
+.fail:
     mov esi, aead_decrypt_fail_msg
     call pm_print_string
     jmp .done
 
+.tamper:
+    ; A one-bit tag change must be rejected before writing plaintext.
+    mov esi, aead_mac_expected_tag
+    mov edi, aead_open_test_bad_tag
+    mov ecx, 16
+    cld
+    rep movsb
+    xor byte [aead_open_test_bad_tag], 1
+    mov dword [aead_open_test_descriptor + 24], aead_open_test_bad_tag
+    mov edi, aead_open_test_plaintext
+    mov ecx, AEAD_MAC_TEST_CT_LEN
+    mov al, 0A5h
+    rep stosb
+    mov esi, aead_open_test_descriptor
+    call aead_open
+    pushfd
+    mov dword [aead_open_test_descriptor + 24], aead_mac_expected_tag
+    popfd
+    jnc .fail
+    mov esi, aead_open_test_plaintext
+    mov ecx, AEAD_MAC_TEST_CT_LEN
+.check_unchanged:
+    cmp byte [esi], 0A5h
+    jne .fail
+    inc esi
+    loop .check_unchanged
 .pass:
     mov esi, aead_decrypt_pass_msg
     call pm_print_string
@@ -174,7 +202,7 @@ aead_decrypt_test_ciphertext:
 
 aead_mac_pass_msg db 'AEAD MAC PASS',13,0
 aead_mac_fail_msg db 'AEAD MAC FAIL',13,0
-aead_decrypt_pass_msg db 'AEAD DECRYPT PASS',13,0
+aead_decrypt_pass_msg db 'AEAD authenticated open + tamper rejection PASS',13,0
 aead_decrypt_fail_msg db 'AEAD DECRYPT FAIL',13,0
 
 aead_mac_test_aad:
@@ -223,3 +251,141 @@ aead_decrypt_take_len dd 0
 aead_mac_chacha_block times 64 db 0
 aead_mac_input times AEAD_MAC_TEST_INPUT_LEN db 0
 aead_mac_test_tag times 16 db 0
+
+; Bounded AEAD open (RFC 8439). Suitable for TLS record experiments;
+; not yet the full 16 KiB TLS record layer. Single caller, non-reentrant.
+; ESI -> descriptor of eight dwords:
+; key, nonce, aad, aad_len, ciphertext, ciphertext_len, tag, output.
+; AAD <= 16, ciphertext <= 1536. Output capacity >= ciphertext_len.
+; Output may alias ciphertext, not the scratch space. On CF=1 the
+; output is untouched. All registers preserved. No plaintext before MAC.
+AEAD_OPEN_MAX_CT equ 1536
+AEAD_OPEN_MAC_CAP equ 16 + AEAD_OPEN_MAX_CT + 16
+
+aead_open:
+    pushad
+    cld
+    mov ebp, esi
+    cmp dword [ebp + 12], 16
+    ja .fail
+    cmp dword [ebp + 20], AEAD_OPEN_MAX_CT
+    ja .fail
+    ; Poly1305 input: AAD, pad16, ciphertext, pad16, two LE64 lengths.
+    mov edi, aead_open_mac
+    xor eax, eax
+    mov ecx, AEAD_OPEN_MAC_CAP
+    rep stosb
+    mov esi, [ebp + 8]
+    mov edi, aead_open_mac
+    mov ecx, [ebp + 12]
+    rep movsb
+    mov eax, [ebp + 12]
+    add eax, 15
+    and eax, -16
+    lea edi, [aead_open_mac + eax]
+    mov esi, [ebp + 16]
+    mov ecx, [ebp + 20]
+    rep movsb
+    mov eax, [ebp + 20]
+    add eax, 15
+    and eax, -16
+    add eax, [ebp + 12]
+    add eax, 15
+    and eax, -16
+    lea edi, [aead_open_mac + eax]
+    mov edx, [ebp + 12]
+    mov [edi], edx
+    mov edx, [ebp + 20]
+    mov [edi + 8], edx
+    add eax, 16
+    mov [aead_open_mac_len], eax
+    ; Derive one-time Poly1305 key using counter 0.
+    mov esi, [ebp]
+    mov edx, [ebp + 4]
+    xor eax, eax
+    mov edi, aead_open_block
+    call chacha20_block
+    mov esi, aead_open_block
+    mov edx, aead_open_mac
+    mov ebx, [aead_open_mac_len]
+    mov edi, aead_open_tag
+    call poly1305_mac
+    ; Compare all 16 bytes without early exit.
+    mov esi, [ebp + 24]
+    mov edi, aead_open_tag
+    xor eax, eax
+    mov ecx, 16
+.compare:
+    mov dl, [esi]
+    xor dl, [edi]
+    or al, dl
+    inc esi
+    inc edi
+    loop .compare
+    test al, al
+    jnz .fail
+    ; Authenticated: decrypt with counters starting at 1.
+    xor ebx, ebx
+    mov dword [aead_open_counter], 1
+.next:
+    cmp ebx, [ebp + 20]
+    jae .ok
+    mov esi, [ebp]
+    mov edx, [ebp + 4]
+    mov eax, [aead_open_counter]
+    mov edi, aead_open_block
+    call chacha20_block
+    mov ecx, [ebp + 20]
+    sub ecx, ebx
+    cmp ecx, 64
+    jbe .count_ok
+    mov ecx, 64
+.count_ok:
+    mov esi, [ebp + 16]
+    add esi, ebx
+    mov edi, [ebp + 28]
+    add edi, ebx
+    mov edx, aead_open_block
+.xor:
+    mov al, [esi]
+    xor al, [edx]
+    stosb
+    inc esi
+    inc edx
+    inc ebx
+    loop .xor
+    inc dword [aead_open_counter]
+    jmp .next
+.ok:
+    call aead_open_clear
+    popad
+    clc
+    ret
+.fail:
+    call aead_open_clear
+    popad
+    stc
+    ret
+
+aead_open_clear:
+    xor eax, eax
+    mov edi, aead_open_block
+    mov ecx, 64
+    rep stosb
+    mov edi, aead_open_tag
+    mov ecx, 16
+    rep stosb
+    ret
+
+aead_open_mac_len dd 0
+aead_open_counter dd 0
+aead_open_mac times AEAD_OPEN_MAC_CAP db 0
+aead_open_block times 64 db 0
+aead_open_tag times 16 db 0
+aead_open_test_bad_tag times 16 db 0
+aead_open_test_plaintext times AEAD_MAC_TEST_CT_LEN db 0
+aead_open_test_descriptor:
+    dd aead_mac_test_key, aead_mac_test_nonce
+    dd aead_mac_test_aad, AEAD_MAC_TEST_AAD_LEN
+    dd aead_mac_test_ciphertext, AEAD_MAC_TEST_CT_LEN
+    dd aead_mac_expected_tag, aead_open_test_plaintext

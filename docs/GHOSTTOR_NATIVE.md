@@ -24,8 +24,11 @@ The reserved kernel region is now 224 sectors (BPB 225 reserved sectors); the bo
 
 ## Required before declaring the browser functional
 
-1. TCP stream reassembly, peer/sequence/checksum validation, retransmission,
-   FIN/RST handling and larger buffers; no truncation of acknowledged data.
+1. Extend GhostNet beyond the tested single connection. The current code
+   validates peer addresses, checksums and sequence numbers, retries SYNs and
+   unacknowledged data, and exposes a bounded ordered byte stream. It discards
+   gaps and requests retransmission with cumulative ACKs. `make test-tcp`
+   verifies local HTTP, SYN retries, timeout, RST and passive FIN close in QEMU.
 2. Complete TLS records (up to protocol limits), handshake reassembly,
    certificate/signature verification, Finished and application traffic.
 3. Tor TLS channel handshake with VERSIONS, CERTS, AUTH_CHALLENGE and NETINFO;
@@ -44,5 +47,6 @@ Planned terminal UX: `torstart`, `torstatus`, `browse https://example.org`,
 `torstop`. These are **planned interfaces**, not commands added by this branch.
 The current `torconn` and `torversions` are debug-only.
 
-References: https://spec.torproject.org/tor-spec/ and
-https://www.rfc-editor.org/rfc/rfc8446.html.
+References include [the Tor protocol specification](https://spec.torproject.org/tor-spec/),
+[RFC 9293 for TCP](https://www.rfc-editor.org/rfc/rfc9293), and
+[RFC 9846 for TLS 1.3](https://www.rfc-editor.org/rfc/rfc9846.html).

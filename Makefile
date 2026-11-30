@@ -4,6 +4,7 @@ ISO_DIR=iso
 BOOT=boot/boot.asm
 KERNEL=kernel/kernel.asm
 PYTHON?=python3
+QEMU?=qemu-system-i386
 PAGES=$(wildcard pages/*.GHT)
 GEX_PROGRAMS=$(BUILD)/HELLO.GEX
 IMG=$(BUILD)/$(PROJECT).img
@@ -61,3 +62,7 @@ test-crypto: $(BUILD)
 	ld -m elf_i386 -o $(BUILD)/crypto_record $(BUILD)/crypto_record.o
 	$(BUILD)/crypto_record
 	@echo "GhostTLS crypto record tests passed"
+
+.PHONY: test-tcp
+test-tcp: img
+	$(PYTHON) tests/qemu_tcp.py --qemu "$(QEMU)"

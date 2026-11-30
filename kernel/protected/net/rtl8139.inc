@@ -55,6 +55,11 @@ RTL8139_TSD_TABT  equ 40000000h
 TCP_STATE_CLOSED equ 0
 TCP_STATE_SYN_SENT equ 1
 TCP_STATE_ESTABLISHED equ 2
+TCP_STATE_LAST_ACK equ 3
+TCP_RX_CAP equ 4096
+TCP_MSS equ 1460
+TCP_CONNECT_TICKS equ 100
+TCP_READ_TICKS equ 40
 
 rtl8139_initialized db 0
 rtl8139_tx_count dd 0
@@ -125,14 +130,18 @@ rtl8139_tcp_last_payload_wire_len dw 0
 rtl8139_tcp_src_port dw 49153
 rtl8139_tcp_dst_port dw 80
 rtl8139_tcp_dst_ip db 10,0,2,2
-rtl8139_tcp_seq dd 01020304h
+rtl8139_tcp_snd_nxt dd 01020304h
+rtl8139_tcp_snd_una dd 0
+rtl8139_tcp_rcv_nxt dd 0
+rtl8139_tcp_peer_window dw 0
+rtl8139_tcp_rx_head dd 0
+rtl8139_tcp_rx_used dd 0
+rtl8139_tcp_rx_fin db 0
+rtl8139_tcp_tx_flags db 0
 rtl8139_tcp_last_src_ip db 0,0,0,0
 rtl8139_tcp_last_src_port dw 0
 rtl8139_tcp_last_dst_port dw 0
 rtl8139_tcp_last_flags db 0
-rtl8139_tcp_last_seq dd 0
-rtl8139_tcp_last_ack dd 0
-rtl8139_tcp_connect_started dd 0
 rtl8139_tcp_rst_count dd 0
 rtl8139_pingtest_tsd dd 0
 rtl8139_pingtest_isr dw 0
@@ -342,8 +351,8 @@ rtl8139_netreset:
     mov word [rtl8139_tcp_last_src_port], 0
     mov word [rtl8139_tcp_last_dst_port], 0
     mov byte [rtl8139_tcp_last_flags], 0
-    mov dword [rtl8139_tcp_last_seq], 0
-    mov dword [rtl8139_tcp_last_ack], 0
+    mov dword [rtl8139_tcp_rx_used], 0
+    mov byte [rtl8139_tcp_rx_fin], 0
 
     mov esi, rtl8139_reset_msg
     call pm_print_string
@@ -380,8 +389,8 @@ rtl8139_netclear:
     mov word [rtl8139_tcp_last_src_port], 0
     mov word [rtl8139_tcp_last_dst_port], 0
     mov byte [rtl8139_tcp_last_flags], 0
-    mov dword [rtl8139_tcp_last_seq], 0
-    mov dword [rtl8139_tcp_last_ack], 0
+    mov dword [rtl8139_tcp_rx_used], 0
+    mov byte [rtl8139_tcp_rx_fin], 0
 
     mov esi, rtl8139_clear_msg
     call pm_print_string
@@ -434,7 +443,10 @@ times RTL8139_TCP_CHECKSUM_CAP db 0
 
 align 256, db 0
 rtl8139_rx_buffer:
-times 8192+16+1500 db 0
+times 8192+16+1600 db 0
+
+rtl8139_rx_wrapped_frame times 1600 db 0
+rtl8139_tcp_rx_fifo times TCP_RX_CAP db 0
 
 rtl8139_rx_ready db 0
 
@@ -734,42 +746,25 @@ rtl8139_tcpconnect_cmd:
     mov esi, pm_cmd_buffer
     call pm_skip_first_word
     call pm_skip_spaces
-
     mov edi, rtl8139_gateway_ip_text
     call pm_starts_with_word
     jnc .usage
 
-    call rtl8139_tcp_use_gateway_ip
-
     call pm_skip_first_word
     call pm_skip_spaces
-
-    mov edi, rtl8139_tcp_dst_port_4433_text
-    call pm_starts_with_word
-    jc .port_4433
-
-    mov edi, rtl8139_tcp_dst_port_8080_text
-    call pm_starts_with_word
-    jc .port_8080
-
-    mov edi, rtl8139_tcp_dst_port_text
-    call pm_starts_with_word
-    jc .port_80
-
-    jmp .usage
-
-.port_4433:
-    mov word [rtl8139_tcp_dst_port], 4433
-    jmp .port_ok
-
-.port_8080:
-    mov word [rtl8139_tcp_dst_port], 8080
-    jmp .port_ok
-
-.port_80:
-    mov word [rtl8139_tcp_dst_port], 80
+    call ghosttor_parse_uint16
+    jc .usage
+    test ax, ax
+    jz .usage
+    mov [rtl8139_tcp_dst_port], ax
+    call rtl8139_tcp_use_gateway_ip
 
 .port_ok:
+    mov byte [rtl8139_tcp_state], TCP_STATE_CLOSED
+    mov dword [rtl8139_tcp_rx_head], 0
+    mov dword [rtl8139_tcp_rx_used], 0
+    mov byte [rtl8139_tcp_rx_fin], 0
+    mov word [rtl8139_tls_record_used], 0
     cmp byte [rtl8139_initialized], 1
     je .ready
 
@@ -790,25 +785,28 @@ rtl8139_tcpconnect_cmd:
     mov word [rtl8139_tcp_src_port], 49152
 .source_ready:
     mov eax, [pm_system_ticks]
-    xor eax, [rtl8139_tcp_seq]
+    xor eax, [rtl8139_tcp_snd_nxt]
     add eax, 09E3779B9h
-    mov [rtl8139_tcp_seq], eax
+    mov [rtl8139_tcp_snd_una], eax
+    mov [rtl8139_tcp_snd_nxt], eax
+    mov dword [rtl8139_tcp_rcv_nxt], 0
     mov byte [rtl8139_tcp_state], TCP_STATE_SYN_SENT
     mov dword [rtl8139_tcp_synack_count], 0
     mov dword [rtl8139_tcp_rst_count], 0
     mov word [rtl8139_tcp_last_payload_len], 0
     mov word [rtl8139_tcp_last_payload_wire_len], 0
-    call rtl8139_build_tcp_syn
-    call rtl8139_tx_submit_current_quiet
-    inc dword [rtl8139_tcp_tx_count]
+    xor ecx, ecx
+    mov al, 02h
+    call rtl8139_tcp_transmit
+    inc dword [rtl8139_tcp_snd_nxt]
 
     mov esi, rtl8139_tcp_syn_sent_msg
     call pm_print_string
 
     ; BIOS PIT ticks (~18.2 Hz): allow real wall-clock time for QEMU
     ; user networking/host TCP. ROK is sticky, not a new-packet event.
-    mov eax, [pm_system_ticks]
-    mov [rtl8139_tcp_connect_started], eax
+    mov ebp, [pm_system_ticks]
+    xor edi, edi
 .poll:
     call rtl8139_rx_process_packet_quiet
     cmp dword [rtl8139_tcp_synack_count], 0
@@ -816,16 +814,27 @@ rtl8139_tcpconnect_cmd:
     cmp dword [rtl8139_tcp_rst_count], 0
     jne .refused
     mov eax, [pm_system_ticks]
-    sub eax, [rtl8139_tcp_connect_started]
-    cmp eax, 100
+    sub eax, ebp
+    cmp eax, TCP_CONNECT_TICKS
     jae .timeout
-    ; Drain queued frames before sleeping until next timer interrupt.
-    mov dx, [rtl8139_io_base]
-    add dx, RTL8139_CR
-    in al, dx
-    test al, RTL8139_CR_BUFE
-    jz .poll
-    hlt
+    ; Retry the same SYN after roughly one and three seconds.
+    cmp eax, 19
+    jb .wait
+    cmp edi, 0
+    je .retry
+    cmp eax, 55
+    jb .wait
+    cmp edi, 1
+    jne .wait
+.retry:
+    inc edi
+    dec dword [rtl8139_tcp_snd_nxt]
+    xor ecx, ecx
+    mov al, 02h
+    call rtl8139_tcp_transmit
+    inc dword [rtl8139_tcp_snd_nxt]
+.wait:
+    call rtl8139_wait_rx_tick
     jmp .poll
 .timeout:
     mov byte [rtl8139_tcp_state], TCP_STATE_CLOSED
@@ -839,8 +848,7 @@ rtl8139_tcpconnect_cmd:
     ret
 
 .synack:
-    call rtl8139_build_tcp_ack
-    call rtl8139_tx_submit_current_quiet
+    call rtl8139_tcp_send_ack
     inc dword [rtl8139_tcp_ack_tx_count]
     mov byte [rtl8139_tcp_state], TCP_STATE_ESTABLISHED
     mov esi, rtl8139_tcp_established_msg
@@ -890,13 +898,16 @@ rtl8139_tcpget_cmd:
     ret
 
 .established:
-    call rtl8139_build_tcp_http_get
-    call rtl8139_tx_submit_current_quiet
-    inc dword [rtl8139_tcp_tx_count]
-    inc dword [rtl8139_tcp_data_tx_count]
-    add dword [rtl8139_tcp_seq], rtl8139_tcp_http_get_len
+    mov esi, rtl8139_tcp_http_get_payload
+    mov ecx, rtl8139_tcp_http_get_len
+    call rtl8139_tcp_send
+    jc .send_failed
 
     mov esi, rtl8139_tcp_data_sent_msg
+    call pm_print_string
+    ret
+.send_failed:
+    mov esi, rtl8139_tcp_send_failed_msg
     call pm_print_string
     ret
 
@@ -911,15 +922,19 @@ rtl8139_tlshello_cmd:
 .established:
     call tls_clienthello_prepare_keyshare
     jc .entropy_failed
-    call rtl8139_build_tcp_tls_clienthello
-    call rtl8139_tx_submit_current_quiet
-    inc dword [rtl8139_tcp_tx_count]
-    inc dword [rtl8139_tcp_data_tx_count]
-    add dword [rtl8139_tcp_seq], tls_clienthello_len
+    mov esi, tls_clienthello_payload
+    mov ecx, tls_clienthello_len
+    call rtl8139_tcp_send
+    jc .send_failed
 
     mov esi, rtl8139_tls_clienthello_sent_msg
     call pm_print_string
 .entropy_failed:
+    ret
+.send_failed:
+    mov byte [tls_client_ephemeral_ready], 0
+    mov esi, rtl8139_tcp_send_failed_msg
+    call pm_print_string
     ret
 
 
@@ -986,6 +1001,8 @@ rtl8139_tlstest_reset_state:
     pushad
 
     mov byte [rtl8139_tcp_state], TCP_STATE_CLOSED
+    mov dword [rtl8139_tcp_rx_used], 0
+    mov byte [rtl8139_tcp_rx_fin], 0
     mov dword [rtl8139_tcp_tx_count], 0
     mov dword [rtl8139_tcp_rx_count], 0
     mov dword [rtl8139_tcp_synack_count], 0
@@ -1028,214 +1045,142 @@ rtl8139_tlstest_reset_state:
     ret
 
 rtl8139_tcprecv_cmd:
-    mov word [rtl8139_tcp_last_payload_len], 0
-    mov word [rtl8139_tcp_last_payload_wire_len], 0
-
-    mov ecx, 40
-.poll:
-    push ecx
-    call rtl8139_wait_for_rx_activity
-    call rtl8139_rx_process_packet_quiet
-    pop ecx
-
-    cmp word [rtl8139_tcp_last_payload_len], 0
-    jne .found
-
-    loop .poll
-
-    mov esi, rtl8139_tcprecv_none_msg
-    call pm_print_string
-    ret
-
-.found:
-    mov esi, rtl8139_tcprecv_msg
-    call pm_print_string
-
-    mov esi, rtl8139_tcprecv_len_msg
-    call pm_print_string
-    movzx eax, word [rtl8139_tcp_last_payload_len]
-    call pm_print_uint32
-    call pm_newline
-
-    call rtl8139_print_tcp_payload_ascii
-
-    call rtl8139_build_tcp_data_ack
-    call rtl8139_tx_submit_current_quiet
-    inc dword [rtl8139_tcp_tx_count]
-    inc dword [rtl8139_tcp_data_ack_tx_count]
-
-    mov esi, rtl8139_tcp_data_ack_sent_msg
-    call pm_print_string
-
-    mov al, [rtl8139_tcp_last_flags]
-    test al, 01h
-    jz .no_fin_single
-
-    inc dword [rtl8139_tcp_fin_ack_tx_count]
-    mov byte [rtl8139_tcp_state], TCP_STATE_CLOSED
-    mov esi, rtl8139_tcp_fin_ack_sent_msg
-    call pm_print_string
-
-.no_fin_single:
-    ret
+    mov byte [rtl8139_tcprecvall_remaining], 1
+    jmp rtl8139_tcp_receive_diagnostic
 
 rtl8139_tcprecvall_cmd:
-    mov byte [rtl8139_tcprecvall_remaining], 32
-    mov dword [rtl8139_tcprecvall_segments], 0
-
-.next_segment:
-    cmp byte [rtl8139_tcprecvall_remaining], 0
-    je .done_all
-
-    dec byte [rtl8139_tcprecvall_remaining]
-    mov word [rtl8139_tcp_last_payload_len], 0
-    mov word [rtl8139_tcp_last_payload_wire_len], 0
-
-    mov ecx, 40
-.poll:
-    push ecx
-    call rtl8139_wait_for_rx_activity
-    call rtl8139_rx_process_packet_quiet
-    pop ecx
-
-    cmp word [rtl8139_tcp_last_payload_len], 0
-    jne .found
-
-    loop .poll
-
-    cmp dword [rtl8139_tcprecvall_segments], 0
-    je .none
-
-    mov esi, rtl8139_tcprecvall_done_msg
-    call pm_print_string
-    ret
-
-.none:
-    mov esi, rtl8139_tcprecv_none_msg
-    call pm_print_string
-    ret
-
-.found:
-    inc dword [rtl8139_tcprecvall_segments]
-
-    mov esi, rtl8139_tcprecv_msg
-    call pm_print_string
-
-    mov esi, rtl8139_tcprecv_len_msg
-    call pm_print_string
-    movzx eax, word [rtl8139_tcp_last_payload_len]
-    call pm_print_uint32
-    call pm_newline
-
-    call rtl8139_print_tcp_payload_ascii
-
-    call rtl8139_build_tcp_data_ack
-    call rtl8139_tx_submit_current_quiet
-    inc dword [rtl8139_tcp_tx_count]
-    inc dword [rtl8139_tcp_data_ack_tx_count]
-
-    mov esi, rtl8139_tcp_data_ack_sent_msg
-    call pm_print_string
-
-    mov al, [rtl8139_tcp_last_flags]
-    test al, 01h
-    jz .next_segment
-
-    inc dword [rtl8139_tcp_fin_ack_tx_count]
-    mov byte [rtl8139_tcp_state], TCP_STATE_CLOSED
-    mov esi, rtl8139_tcp_fin_ack_sent_msg
-    call pm_print_string
-
-    mov esi, rtl8139_tcp_fin_closed_msg
-    call pm_print_string
-    ret
-
-.done_all:
-    mov esi, rtl8139_tcprecvall_done_msg
-    call pm_print_string
-    ret
+    mov byte [rtl8139_tcprecvall_remaining], 64
+    jmp rtl8139_tcp_receive_diagnostic
 
 rtl8139_tlsrecv_cmd:
-    mov byte [rtl8139_tcprecvall_remaining], 16
+    mov byte [rtl8139_tcprecvall_remaining], 64
+    call rtl8139_tls_receive_records
+    jmp rtl8139_tcp_receive_status
+
+rtl8139_tcp_receive_diagnostic:
     mov dword [rtl8139_tcprecvall_segments], 0
-
-.next_segment:
-    cmp byte [rtl8139_tcprecvall_remaining], 0
-    je .done_all
-
-    dec byte [rtl8139_tcprecvall_remaining]
-    mov word [rtl8139_tcp_last_payload_len], 0
-    mov word [rtl8139_tcp_last_payload_wire_len], 0
-
-    mov ecx, 40
-.poll:
-    push ecx
-    call rtl8139_wait_for_rx_activity
-    call rtl8139_rx_process_packet_quiet
-    pop ecx
-
-    cmp word [rtl8139_tcp_last_payload_len], 0
-    jne .found
-
-    loop .poll
-
-    cmp dword [rtl8139_tcprecvall_segments], 0
-    je .none
-
-    mov esi, rtl8139_tlsrecv_done_msg
-    call pm_print_string
-    ret
-
-.none:
-    mov esi, rtl8139_tcprecv_none_msg
-    call pm_print_string
-    ret
-
-.found:
+.next:
+    mov edi, rtl8139_tcp_payload_buffer
+    mov ecx, TCP_MSS
+    call rtl8139_tcp_read
+    mov [rtl8139_tcp_last_payload_len], ax
+    test eax, eax
+    jz rtl8139_tcp_receive_status
     inc dword [rtl8139_tcprecvall_segments]
-
     mov esi, rtl8139_tcprecv_msg
     call pm_print_string
-
     mov esi, rtl8139_tcprecv_len_msg
     call pm_print_string
-    movzx eax, word [rtl8139_tcp_last_payload_len]
     call pm_print_uint32
     call pm_newline
+    call rtl8139_print_tcp_payload_ascii
+    dec byte [rtl8139_tcprecvall_remaining]
+    jnz .next
 
-    mov esi, rtl8139_tcp_payload_wire_len_msg
-    call pm_print_string
-    movzx eax, word [rtl8139_tcp_last_payload_wire_len]
-    call pm_print_uint32
-    call pm_newline
-
-    call rtl8139_print_tls_payload_info
-
-    call rtl8139_build_tcp_data_ack
-    call rtl8139_tx_submit_current_quiet
-    inc dword [rtl8139_tcp_tx_count]
-    inc dword [rtl8139_tcp_data_ack_tx_count]
-
-    mov esi, rtl8139_tcp_data_ack_sent_msg
-    call pm_print_string
-
-    mov al, [rtl8139_tcp_last_flags]
-    test al, 01h
-    jz .next_segment
-
-    inc dword [rtl8139_tcp_fin_ack_tx_count]
-    mov byte [rtl8139_tcp_state], TCP_STATE_CLOSED
-    mov esi, rtl8139_tcp_fin_ack_sent_msg
-    call pm_print_string
-
+rtl8139_tcp_receive_status:
+    cmp byte [rtl8139_tcp_rx_fin], 0
+    je .no_fin
+    cmp byte [rtl8139_tcp_state], TCP_STATE_CLOSED
+    jne .no_fin
     mov esi, rtl8139_tcp_fin_closed_msg
-    call pm_print_string
+    jmp pm_print_string
+.no_fin:
+    mov esi, rtl8139_tcprecvall_done_msg
+    cmp dword [rtl8139_tcprecvall_segments], 0
+    jne .print
+    mov esi, rtl8139_tcprecv_none_msg
+.print:
+    jmp pm_print_string
+
+; Read up to ECX contiguous stream bytes into EDI, returning EAX bytes.
+; Zero means idle timeout or EOF; consult the TCP state and FIN flag.
+rtl8139_tcp_read:
+    pushad
+    mov ebp, [pm_system_ticks]
+.poll:
+    mov eax, [rtl8139_tcp_rx_used]
+    test eax, eax
+    jnz .read
+    cmp byte [rtl8139_tcp_state], TCP_STATE_CLOSED
+    je .return
+    call rtl8139_rx_process_packet_quiet
+    mov eax, [rtl8139_tcp_rx_used]
+    test eax, eax
+    jnz .read
+    cmp byte [rtl8139_tcp_state], TCP_STATE_CLOSED
+    je .return
+    call rtl8139_wait_rx_tick
+    mov eax, [pm_system_ticks]
+    sub eax, ebp
+    cmp eax, TCP_READ_TICKS
+    jb .poll
+    xor eax, eax
+    jmp .return
+.read:
+    cmp eax, ecx
+    jbe .have_length
+    mov eax, ecx
+.have_length:
+    mov ecx, eax
+    mov ebx, [rtl8139_tcp_rx_head]
+    sub [rtl8139_tcp_rx_used], ecx
+    cld
+.copy:
+    test ecx, ecx
+    jz .copied
+    mov dl, [rtl8139_tcp_rx_fifo + ebx]
+    mov [edi], dl
+    inc edi
+    inc ebx
+    and ebx, TCP_RX_CAP - 1
+    dec ecx
+    jmp .copy
+.copied:
+    mov [rtl8139_tcp_rx_head], ebx
+    cmp byte [rtl8139_tcp_state], TCP_STATE_ESTABLISHED
+    jne .return
+    call rtl8139_tcp_send_ack       ; advertise the freed receive window
+.return:
+    mov [esp + 28], eax
+    popad
     ret
 
-.done_all:
-    mov esi, rtl8139_tlsrecv_done_msg
-    call pm_print_string
+; Reassemble bounded cleartext TLS records across TCP reads for the
+; existing ServerHello diagnostics. Keep partial records for the next call.
+rtl8139_tls_receive_records:
+    mov dword [rtl8139_tcprecvall_segments], 0
+.next:
+    movzx ebx, word [rtl8139_tls_record_used]
+    mov ecx, 5
+    cmp ebx, ecx
+    jb .read
+    movzx ecx, word [rtl8139_tls_record_buffer + 3]
+    xchg cl, ch
+    add ecx, 5
+    cmp ecx, TCP_MSS
+    ja .too_large
+    cmp ebx, ecx
+    je .complete
+.read:
+    sub ecx, ebx
+    lea edi, [rtl8139_tls_record_buffer + ebx]
+    call rtl8139_tcp_read
+    test eax, eax
+    jz .done
+    add [rtl8139_tls_record_used], ax
+    jmp .next
+.complete:
+    mov [rtl8139_tcp_last_payload_len], bx
+    call rtl8139_print_tls_payload_info
+    mov word [rtl8139_tls_record_used], 0
+    inc dword [rtl8139_tcprecvall_segments]
+    dec byte [rtl8139_tcprecvall_remaining]
+    jnz .next
+.done:
     ret
+.too_large:
+    mov esi, rtl8139_tls_record_limit_msg
+    jmp pm_print_string
 
 rtl8139_tcpstat:
     mov esi, rtl8139_tcpstat_msg
@@ -1335,6 +1280,8 @@ rtl8139_print_tcp_state:
     je .syn_sent
     cmp byte [rtl8139_tcp_state], TCP_STATE_ESTABLISHED
     je .established
+    cmp byte [rtl8139_tcp_state], TCP_STATE_LAST_ACK
+    je .last_ack
     mov esi, rtl8139_tcp_state_closed_msg
     call pm_print_string
     ret
@@ -1346,6 +1293,9 @@ rtl8139_print_tcp_state:
     mov esi, rtl8139_tcp_state_established_msg
     call pm_print_string
     ret
+.last_ack:
+    mov esi, rtl8139_tcp_state_last_ack_msg
+    jmp pm_print_string
 
 rtl8139_build_icmp_echo_request:
     pushad
@@ -1488,531 +1438,212 @@ rtl8139_build_udp_packet:
     popad
     ret
 
-rtl8139_build_tcp_syn:
+; ESI = bytes to send, ECX = count. One segment may be outstanding.
+; Return CF on timeout/reset, with the connection closed.
+rtl8139_tcp_send:
     pushad
-
-    mov edi, rtl8139_tx_buffer
-    mov ecx, 2048
-    xor eax, eax
-    rep stosb
-
-    mov edi, rtl8139_tx_buffer
-    call rtl8139_write_ipv4_tcp_frame_prefix
-
-    mov ax, [rtl8139_tcp_src_port]
-    xchg al, ah
-    stosw
-
-    mov ax, [rtl8139_tcp_dst_port]
-    xchg al, ah
-    stosw
-
-    mov eax, [rtl8139_tcp_seq]
-    call rtl8139_stos_be32
-
-    xor eax, eax
-    call rtl8139_stos_be32
-
-    mov al, 50h
-    stosb
-    mov al, 02h
-    stosb
-    mov al, 40h
-    stosb
-    xor al, al
-    stosb
-    xor ax, ax
-    stosw
-    stosw
-
-    call rtl8139_finish_tcp_checksum
-    mov dword [rtl8139_tx_len], 60
-
-    popad
-    ret
-
-rtl8139_build_tcp_ack:
-    pushad
-
-    mov edi, rtl8139_tx_buffer
-    mov ecx, 2048
-    xor eax, eax
-    rep stosb
-
-    mov edi, rtl8139_tx_buffer
-    call rtl8139_write_ipv4_tcp_frame_prefix
-
-    mov ax, [rtl8139_tcp_src_port]
-    xchg al, ah
-    stosw
-
-    mov ax, [rtl8139_tcp_dst_port]
-    xchg al, ah
-    stosw
-
-    mov eax, [rtl8139_tcp_seq]
-    inc eax
-    call rtl8139_stos_be32
-
-    mov eax, [rtl8139_tcp_last_seq]
-    inc eax
-    call rtl8139_stos_be32
-
-    mov al, 50h
-    stosb
-    mov al, 10h
-    stosb
-    mov al, 40h
-    stosb
-    xor al, al
-    stosb
-    xor ax, ax
-    stosw
-    stosw
-
-    call rtl8139_finish_tcp_checksum
-    mov dword [rtl8139_tx_len], 60
-
-    popad
-    ret
-
-rtl8139_build_tcp_data_ack:
-    pushad
-
-    mov edi, rtl8139_tx_buffer
-    mov ecx, 2048
-    xor eax, eax
-    rep stosb
-
-    mov edi, rtl8139_tx_buffer
-    call rtl8139_write_ipv4_tcp_frame_prefix
-
-    mov ax, [rtl8139_tcp_src_port]
-    xchg al, ah
-    stosw
-
-    mov ax, [rtl8139_tcp_dst_port]
-    xchg al, ah
-    stosw
-
-    ; Sequence number: use ACK received from peer.
-    ; After our GET, peer ACK tells us the next seq it expects from us.
-    mov eax, [rtl8139_tcp_last_ack]
-    call rtl8139_stos_be32
-
-    ; ACK number: peer sequence + real TCP payload length, plus 1 if FIN is set.
-    mov eax, [rtl8139_tcp_last_seq]
-    movzx edx, word [rtl8139_tcp_last_payload_wire_len]
-    add eax, edx
-
-    mov dl, [rtl8139_tcp_last_flags]
-    test dl, 01h
-    jz .no_fin_ack_seq
-    inc eax
-
-.no_fin_ack_seq:
-    call rtl8139_stos_be32
-
-    mov al, 50h
-    stosb
-    mov al, 10h
-    stosb
-    mov al, 40h
-    stosb
-    xor al, al
-    stosb
-    xor ax, ax
-    stosw
-    stosw
-
-    call rtl8139_finish_tcp_checksum
-    mov dword [rtl8139_tx_len], 60
-
-    popad
-    ret
-
-rtl8139_build_tcp_http_get:
-    pushad
-
-    mov edi, rtl8139_tx_buffer
-    mov ecx, 2048
-    xor eax, eax
-    rep stosb
-
-    mov edi, rtl8139_tx_buffer
-
-    ; Ethernet destination MAC
-    mov esi, rtl8139_gateway_mac
-    mov ecx, 6
-.copy_dst:
-    lodsb
-    stosb
-    loop .copy_dst
-
-    ; Ethernet source MAC
-    mov esi, rtl8139_mac
-    mov ecx, 6
-.copy_src:
-    lodsb
-    stosb
-    loop .copy_src
-
-    ; Ethertype IPv4
-    mov al, 08h
-    stosb
-    mov al, 00h
-    stosb
-
-    ; IPv4 header with TCP + payload length
-    mov ax, 20 + 20 + rtl8139_tcp_http_get_len
-    mov bl, 06h
-    mov esi, rtl8139_tcp_dst_ip
-    call rtl8139_write_ipv4_header
-
-    ; TCP source port
-    mov ax, [rtl8139_tcp_src_port]
-    xchg al, ah
-    stosw
-
-    ; TCP destination port
-    mov ax, [rtl8139_tcp_dst_port]
-    xchg al, ah
-    stosw
-
-    ; TCP sequence number: initial seq + SYN byte
-    mov eax, [rtl8139_tcp_seq]
-    inc eax
-    call rtl8139_stos_be32
-
-    ; TCP ACK number: peer SYN seq + 1
-    mov eax, [rtl8139_tcp_last_seq]
-    inc eax
-    call rtl8139_stos_be32
-
-    ; TCP header length
-    mov al, 50h
-    stosb
-
-    ; Flags: PSH + ACK
+    mov edi, ecx
+.next:
+    test edi, edi
+    jz .ok
+    mov ebp, [pm_system_ticks]
+.window:
+    cmp byte [rtl8139_tcp_state], TCP_STATE_ESTABLISHED
+    jne .abort
+    movzx ecx, word [rtl8139_tcp_peer_window]
+    test ecx, ecx
+    jnz .send
+    call rtl8139_rx_process_packet_quiet
+    call rtl8139_wait_rx_tick
+    mov eax, [pm_system_ticks]
+    sub eax, ebp
+    cmp eax, TCP_CONNECT_TICKS
+    jb .window
+    jmp .abort
+.send:
+    cmp ecx, 536                 ; default MSS when no peer option is used
+    jbe .within_mss
+    mov ecx, 536
+.within_mss:
+    cmp ecx, edi
+    jbe .within_length
+    mov ecx, edi
+.within_length:
+    mov ebx, [rtl8139_tcp_snd_nxt]
     mov al, 18h
-    stosb
+    call rtl8139_tcp_transmit
+    inc dword [rtl8139_tcp_data_tx_count]
+    add [rtl8139_tcp_snd_nxt], ecx
+    mov ebp, [pm_system_ticks]
+    xor edx, edx                 ; retransmission count
+.wait_ack:
+    call rtl8139_rx_process_packet_quiet
+    cmp byte [rtl8139_tcp_state], TCP_STATE_ESTABLISHED
+    jne .abort
+    mov eax, [rtl8139_tcp_snd_nxt]
+    cmp eax, [rtl8139_tcp_snd_una]
+    je .acked
+    mov eax, [pm_system_ticks]
+    sub eax, ebp
+    cmp eax, TCP_CONNECT_TICKS
+    jae .abort
+    cmp eax, 19
+    jb .wait_tick
+    test edx, edx
+    jz .resend
+    cmp eax, 55
+    jb .wait_tick
+    cmp edx, 1
+    jne .wait_tick
+.resend:
+    inc edx
+    ; Resend only the unacknowledged suffix, keeping SND.NXT unchanged.
+    push esi
+    push ecx
+    mov eax, [rtl8139_tcp_snd_una]
+    mov [rtl8139_tcp_snd_nxt], eax
+    sub eax, ebx
+    add esi, eax
+    sub ecx, eax
+    mov al, 18h
+    call rtl8139_tcp_transmit
+    add [rtl8139_tcp_snd_nxt], ecx
+    pop ecx
+    pop esi
+.wait_tick:
+    call rtl8139_wait_rx_tick
+    jmp .wait_ack
+.acked:
+    add esi, ecx
+    sub edi, ecx
+    jmp .next
+.abort:
+    mov byte [rtl8139_tcp_state], TCP_STATE_CLOSED
+    popad
+    stc
+    ret
+.ok:
+    popad
+    clc
+    ret
 
-    ; Window
-    mov al, 40h
-    stosb
-    xor al, al
-    stosb
-
-    ; Checksum + urgent pointer initially zero
-    xor ax, ax
-    stosw
-    stosw
-
-    ; Payload
-    mov esi, rtl8139_tcp_http_get_payload
-    mov ecx, rtl8139_tcp_http_get_len
-.copy_payload:
-    lodsb
-    stosb
-    loop .copy_payload
-
-    call rtl8139_finish_tcp_checksum_payload
-
-    mov dword [rtl8139_tx_len], 14 + 20 + 20 + rtl8139_tcp_http_get_len
-
+rtl8139_tcp_send_ack:
+    pushad
+    xor ecx, ecx
+    mov al, 10h
+    call rtl8139_tcp_transmit
     popad
     ret
 
-rtl8139_build_tcp_tls_clienthello:
+; Sleep only if the RTL8139 RX ring has no queued frames.
+rtl8139_wait_rx_tick:
+    push eax
+    push edx
+    mov dx, [rtl8139_io_base]
+    add dx, RTL8139_CR
+    in al, dx
+    test al, RTL8139_CR_BUFE
+    jz .done
+    hlt
+.done:
+    pop edx
+    pop eax
+    ret
+
+; AL = flags, ESI = payload, ECX = payload length (at most TCP_MSS).
+; Send a frame using the flow's SND.NXT, RCV.NXT and available RX space.
+rtl8139_tcp_transmit:
     pushad
-
+    mov [rtl8139_tcp_tx_flags], al
+    push esi
+    mov ebp, ecx
     mov edi, rtl8139_tx_buffer
-    mov ecx, 2048
-    xor eax, eax
-    rep stosb
-
-    mov edi, rtl8139_tx_buffer
-
-    ; Ethernet destination MAC
     mov esi, rtl8139_gateway_mac
     mov ecx, 6
-.copy_dst:
-    lodsb
-    stosb
-    loop .copy_dst
-
-    ; Ethernet source MAC
+    cld
+    rep movsb
     mov esi, rtl8139_mac
-    mov ecx, 6
-.copy_src:
-    lodsb
-    stosb
-    loop .copy_src
-
-    ; Ethertype IPv4
-    mov al, 08h
-    stosb
-    mov al, 00h
-    stosb
-
-    ; IPv4 header with TCP + payload length
-    mov ax, 20 + 20 + tls_clienthello_len
-    mov bl, 06h
+    mov cl, 6
+    rep movsb
+    mov ax, 0008h
+    stosw
+    lea eax, [ebp + 40]
+    mov bl, 6
     mov esi, rtl8139_tcp_dst_ip
     call rtl8139_write_ipv4_header
 
-    ; TCP source port
     mov ax, [rtl8139_tcp_src_port]
     xchg al, ah
     stosw
-
-    ; TCP destination port
     mov ax, [rtl8139_tcp_dst_port]
     xchg al, ah
     stosw
-
-    ; TCP sequence number: initial seq + SYN byte
-    mov eax, [rtl8139_tcp_seq]
-    inc eax
-    call rtl8139_stos_be32
-
-    ; TCP ACK number: peer SYN seq + 1
-    mov eax, [rtl8139_tcp_last_seq]
-    inc eax
-    call rtl8139_stos_be32
-
-    ; TCP header length
+    mov eax, [rtl8139_tcp_snd_nxt]
+    bswap eax
+    stosd
+    mov eax, [rtl8139_tcp_rcv_nxt]
+    bswap eax
+    stosd
     mov al, 50h
-    stosb
-
-    ; Flags: PSH + ACK
-    mov al, 18h
-    stosb
-
-    ; Window
-    mov al, 40h
-    stosb
-    xor al, al
-    stosb
-
-    ; Checksum + urgent pointer initially zero
-    xor ax, ax
+    mov ah, [rtl8139_tcp_tx_flags]
     stosw
+    mov eax, TCP_RX_CAP
+    sub eax, [rtl8139_tcp_rx_used]
+    xchg al, ah
+    stosw
+    xor eax, eax
+    stosd                         ; checksum and urgent pointer
+    pop esi
+    mov ecx, ebp
+    rep movsb
+    stosd                         ; Ethernet minimum-frame padding
     stosw
 
-    ; Payload
-    mov esi, tls_clienthello_payload
-    mov ecx, tls_clienthello_len
-.copy_payload:
-    lodsb
-    stosb
-    loop .copy_payload
-
-    call rtl8139_finish_tcp_checksum_tls_clienthello
-
-    mov dword [rtl8139_tx_len], 14 + 20 + 20 + tls_clienthello_len
-
-    popad
-    ret
-
-rtl8139_write_ipv4_tcp_frame_prefix:
-    mov esi, rtl8139_gateway_mac
-    mov ecx, 6
-.copy_dst:
-    lodsb
-    stosb
-    loop .copy_dst
-
-    mov esi, rtl8139_mac
-    mov ecx, 6
-.copy_src:
-    lodsb
-    stosb
-    loop .copy_src
-
-    mov al, 08h
-    stosb
-    mov al, 00h
-    stosb
-
-    mov ax, 20 + 20
-    mov bl, 06h
-    mov esi, rtl8139_tcp_dst_ip
-    call rtl8139_write_ipv4_header
-    ret
-
-rtl8139_stos_be32:
-    push eax
-    shr eax, 24
-    stosb
-    pop eax
-    push eax
-    shr eax, 16
-    stosb
-    pop eax
-    push eax
-    shr eax, 8
-    stosb
-    pop eax
-    stosb
-    ret
-
-rtl8139_finish_tcp_checksum:
-    pushad
-
-    mov edi, rtl8139_tcp_checksum_buffer
-    mov ecx, RTL8139_TCP_CHECKSUM_CAP
-    xor eax, eax
-    rep stosb
-
-    mov edi, rtl8139_tcp_checksum_buffer
-    mov esi, rtl8139_local_ip
-    mov ecx, 4
-.copy_src_ip:
-    lodsb
-    stosb
-    loop .copy_src_ip
-
-    mov esi, rtl8139_tcp_dst_ip
-    mov ecx, 4
-.copy_dst_ip:
-    lodsb
-    stosb
-    loop .copy_dst_ip
-
-    xor al, al
-    stosb
-    mov al, 06h
-    stosb
-    xor al, al
-    stosb
-    mov al, 20
-    stosb
-
+    mov ebx, rtl8139_tx_buffer + 26
     mov esi, rtl8139_tx_buffer + 34
-    mov ecx, 20
-.copy_tcp:
-    lodsb
-    stosb
-    loop .copy_tcp
+    lea ecx, [ebp + 20]
+    call rtl8139_tcp_checksum
+    xchg al, ah
+    mov [esi + 16], ax
 
-    mov esi, rtl8139_tcp_checksum_buffer
-    mov ecx, 12 + 20
-    call rtl8139_checksum
-    mov [rtl8139_tx_buffer + 50], ah
-    mov [rtl8139_tx_buffer + 51], al
-
+    lea eax, [ebp + 54]
+    cmp eax, 60
+    jae .length_ok
+    mov eax, 60
+.length_ok:
+    mov [rtl8139_tx_len], eax
+    call rtl8139_tx_submit_current_quiet
+    inc dword [rtl8139_tcp_tx_count]
     popad
     ret
 
-rtl8139_finish_tcp_checksum_payload:
-    pushad
-
+; EBX = adjacent IPv4 source/destination addresses, ESI = TCP segment,
+; ECX = TCP length (20..1480). Return AX = network checksum as an integer.
+rtl8139_tcp_checksum:
+    push ecx
+    push esi
+    push edi
     mov edi, rtl8139_tcp_checksum_buffer
-    mov ecx, RTL8139_TCP_CHECKSUM_CAP
-    xor eax, eax
-    rep stosb
-
-    mov edi, rtl8139_tcp_checksum_buffer
-
-    mov esi, rtl8139_local_ip
-    mov ecx, 4
-.copy_src_ip:
-    lodsb
-    stosb
-    loop .copy_src_ip
-
-    mov esi, rtl8139_tcp_dst_ip
-    mov ecx, 4
-.copy_dst_ip:
-    lodsb
-    stosb
-    loop .copy_dst_ip
-
-    xor al, al
-    stosb
-    mov al, 06h
-    stosb
-
-    ; TCP length = 20-byte header + payload
-    xor al, al
-    stosb
-    mov al, 20 + rtl8139_tcp_http_get_len
-    stosb
-
-    mov esi, rtl8139_tx_buffer + 34
-    mov ecx, 20 + rtl8139_tcp_http_get_len
-.copy_tcp:
-    lodsb
-    stosb
-    loop .copy_tcp
-
+    cld
+    mov eax, [ebx]
+    stosd
+    mov eax, [ebx + 4]
+    stosd
+    mov ax, 0600h
+    stosw
+    mov eax, ecx
+    xchg al, ah
+    stosw
+    rep movsb
     mov esi, rtl8139_tcp_checksum_buffer
-    mov ecx, 12 + 20 + rtl8139_tcp_http_get_len
+    mov ecx, [esp + 8]
+    add ecx, 12
     call rtl8139_checksum
-
-    mov [rtl8139_tx_buffer + 50], ah
-    mov [rtl8139_tx_buffer + 51], al
-
-    popad
+    pop edi
+    pop esi
+    pop ecx
     ret
 
-; EDI=IPv4 header destination, AX=IPv4 total length, BL=protocol, ESI=dst IP.
-; Returns EDI advanced past the 20-byte header.
-rtl8139_finish_tcp_checksum_tls_clienthello:
-    pushad
-
-    mov edi, rtl8139_tcp_checksum_buffer
-    mov ecx, RTL8139_TCP_CHECKSUM_CAP
-    xor eax, eax
-    rep stosb
-
-    mov edi, rtl8139_tcp_checksum_buffer
-
-    mov esi, rtl8139_local_ip
-    mov ecx, 4
-.copy_src_ip:
-    lodsb
-    stosb
-    loop .copy_src_ip
-
-    mov esi, rtl8139_tcp_dst_ip
-    mov ecx, 4
-.copy_dst_ip:
-    lodsb
-    stosb
-    loop .copy_dst_ip
-
-    xor al, al
-    stosb
-    mov al, 06h
-    stosb
-
-    ; TCP length = 20-byte header + payload
-    xor al, al
-    stosb
-    mov al, 20 + tls_clienthello_len
-    stosb
-
-    mov esi, rtl8139_tx_buffer + 34
-    mov ecx, 20 + tls_clienthello_len
-.copy_tcp:
-    lodsb
-    stosb
-    loop .copy_tcp
-
-    mov esi, rtl8139_tcp_checksum_buffer
-    mov ecx, 12 + 20 + tls_clienthello_len
-    call rtl8139_checksum
-
-    mov [rtl8139_tx_buffer + 50], ah
-    mov [rtl8139_tx_buffer + 51], al
-
-    popad
-    ret
-
-; EDI=IPv4 header destination, AX=IPv4 total length, BL=protocol, ESI=dst IP.
-; Returns EDI advanced past the 20-byte header.
 rtl8139_write_ipv4_header:
     push eax
     push ebx
@@ -2083,15 +1714,16 @@ rtl8139_ensure_gateway_mac:
     call rtl8139_build_arp_request
     call rtl8139_tx_submit_current_quiet
 
-    mov ecx, 4
+    mov ecx, [pm_system_ticks]
 .process:
-    push ecx
-    call rtl8139_wait_for_rx_activity
     call rtl8139_rx_process_packet_quiet
-    pop ecx
     cmp byte [rtl8139_gateway_mac_known], 1
     je .done
-    loop .process
+    call rtl8139_wait_rx_tick
+    mov eax, [pm_system_ticks]
+    sub eax, ecx
+    cmp eax, 19
+    jb .process
 .done:
     ret
 
@@ -2453,10 +2085,8 @@ rtl8139_udp_src_ip_msg db 'src IP: ',0
 rtl8139_udp_src_port_msg db 'src port: ',0
 rtl8139_udp_dst_port_msg db 'dst port: ',0
 rtl8139_udp_len_msg db 'length: ',0
-rtl8139_tcp_dst_port_text db '80',0
-rtl8139_tcpconnect_usage_msg db 'Usage: tcpconnect 10.0.2.2 80|8080|4433',13,0
+rtl8139_tcpconnect_usage_msg db 'Usage: tcpconnect 10.0.2.2 PORT',13,0
 rtl8139_tcp_syn_sent_msg db 'TCP SYN sent',13,0
-rtl8139_tcp_syn_wait_msg db 'TCP state: SYN_SENT',13,0
 rtl8139_tcp_established_msg db 'TCP state: ESTABLISHED',13,0
 rtl8139_tcp_no_arp_msg db 'TCP failed: gateway MAC unknown',13,0
 rtl8139_tcpstat_msg db 'TCP state:',13,0
@@ -2464,6 +2094,7 @@ rtl8139_tcp_state_msg db 'state=',0
 rtl8139_tcp_state_closed_msg db 'CLOSED',13,0
 rtl8139_tcp_state_syn_sent_msg db 'SYN_SENT',13,0
 rtl8139_tcp_state_established_msg db 'ESTABLISHED',13,0
+rtl8139_tcp_state_last_ack_msg db 'LAST_ACK',13,0
 rtl8139_tcp_tx_msg db 'tcp_tx=',0
 rtl8139_tcp_rx_msg db 'tcp_rx=',0
 rtl8139_tcp_synack_msg db 'synack_rx=',0
@@ -4519,9 +4150,8 @@ rtl8139_rx_packet:
     call pm_print_uint32
     call pm_newline
 
-    mov edi, rtl8139_rx_buffer
-    add edi, ebx
-    add edi, 4
+    call rtl8139_rx_frame
+    mov edi, esi
 
     mov esi, rtl8139_rxpacket_dst_msg
     call pm_print_string
@@ -4690,9 +4320,7 @@ rtl8139_rx_dump_current:
 
     mov esi, rtl8139_rxpacket_frame_msg
     call pm_print_string
-    mov esi, rtl8139_rx_buffer
-    add esi, ebx
-    add esi, 4
+    lea esi, [rtl8139_rx_buffer + ebx + 4]
     mov ecx, 64
     call rtl8139_dump_bytes
 
@@ -4760,9 +4388,9 @@ rtl8139_rx_process_packet_quiet:
     cmp edx, 1600
     ja .discard
 
-    mov esi, rtl8139_rx_buffer
-    add esi, ebx
-    add esi, 4
+    test byte [rtl8139_rx_buffer + ebx], 1
+    jz .advance
+    call rtl8139_rx_frame
 
     cmp byte [esi + 12], 08h
     jne .advance
@@ -4883,13 +4511,11 @@ rtl8139_rx_parse_current:
     pushad
 
     mov ebx, [rtl8139_rx_offset]
-    movzx eax, word [rtl8139_rx_buffer + ebx + 2]
-    cmp eax, 42
+    movzx edx, word [rtl8139_rx_buffer + ebx + 2]
+    cmp edx, 42
     jb .done
 
-    mov esi, rtl8139_rx_buffer
-    add esi, ebx
-    add esi, 4
+    call rtl8139_rx_frame
 
     cmp byte [esi + 12], 08h
     jne .done
@@ -5076,37 +4702,39 @@ rtl8139_rx_parse_current:
     popad
     ret
 
+; ESI points to the contiguous Ethernet frame. Verify lengths, addresses,
+; checksums and sequence state before acknowledging or publishing any bytes.
 rtl8139_rx_record_tcp_current:
     pushad
-
-    ; Fixed 20-byte IPv4 header only, no fragmented TCP datagrams.
+    cmp byte [rtl8139_tcp_state], TCP_STATE_CLOSED
+    je .done
     mov ebx, [rtl8139_rx_offset]
     movzx ecx, word [rtl8139_rx_buffer + ebx + 2]
     cmp ecx, 58
     jb .done
-    sub ecx, 18                 ; Ethernet header + FCS
-    cmp byte [esi + 14], 45h
+    sub ecx, 18                    ; Ethernet header + FCS
+    cmp byte [esi + 14], 45h        ; fixed IPv4 header, no options
     jne .done
-    cmp byte [esi + 23], 06h
+    cmp byte [esi + 23], 6
     jne .done
-    test byte [esi + 20], 3Fh
+    test word [esi + 20], 0FF3Fh    ; MF and fragment offset
     jnz .done
-    cmp byte [esi + 21], 0
-    jne .done
-    movzx eax, byte [esi + 16]
-    shl eax, 8
-    mov al, [esi + 17]
-    cmp eax, 40
+    movzx eax, word [esi + 16]
+    xchg al, ah
+    mov ebp, eax
+    cmp ebp, 40
     jb .done
-    cmp eax, ecx
+    cmp ebp, ecx
     ja .done
-    movzx ecx, byte [esi + 46]
-    shr ecx, 4
-    shl ecx, 2
-    cmp ecx, 20
+    cmp ebp, 1500
+    ja .done
+    sub ebp, 20
+    movzx edi, byte [esi + 46]
+    and edi, 0F0h
+    shr edi, 2
+    cmp edi, 20
     jb .done
-    sub eax, 20
-    cmp ecx, eax
+    cmp edi, ebp
     ja .done
     mov eax, [esi + 26]
     cmp eax, [rtl8139_tcp_dst_ip]
@@ -5123,151 +4751,177 @@ rtl8139_rx_record_tcp_current:
     cmp ax, [rtl8139_tcp_src_port]
     jne .done
 
-    mov al, [esi + 26]
-    mov [rtl8139_tcp_last_src_ip], al
-    mov al, [esi + 27]
-    mov [rtl8139_tcp_last_src_ip + 1], al
-    mov al, [esi + 28]
-    mov [rtl8139_tcp_last_src_ip + 2], al
-    mov al, [esi + 29]
-    mov [rtl8139_tcp_last_src_ip + 3], al
+    push esi
+    add esi, 14
+    mov ecx, 20
+    call rtl8139_checksum
+    pop esi
+    test ax, ax
+    jnz .done
+    lea ebx, [esi + 26]
+    add esi, 34
+    mov ecx, ebp
+    call rtl8139_tcp_checksum
+    test ax, ax
+    jnz .done
 
-    movzx eax, byte [esi + 34]
-    shl eax, 8
-    movzx edx, byte [esi + 35]
-    or eax, edx
+    mov eax, [rtl8139_tcp_dst_ip]
+    mov [rtl8139_tcp_last_src_ip], eax
+    mov ax, [rtl8139_tcp_dst_port]
     mov [rtl8139_tcp_last_src_port], ax
-
-    movzx eax, byte [esi + 36]
-    shl eax, 8
-    movzx edx, byte [esi + 37]
-    or eax, edx
+    mov ax, [rtl8139_tcp_src_port]
     mov [rtl8139_tcp_last_dst_port], ax
-
-    movzx eax, byte [esi + 38]
-    shl eax, 8
-    movzx edx, byte [esi + 39]
-    or eax, edx
-    shl eax, 8
-    movzx edx, byte [esi + 40]
-    or eax, edx
-    shl eax, 8
-    movzx edx, byte [esi + 41]
-    or eax, edx
-    mov [rtl8139_tcp_last_seq], eax
-
-    movzx eax, byte [esi + 42]
-    shl eax, 8
-    movzx edx, byte [esi + 43]
-    or eax, edx
-    shl eax, 8
-    movzx edx, byte [esi + 44]
-    or eax, edx
-    shl eax, 8
-    movzx edx, byte [esi + 45]
-    or eax, edx
-    mov [rtl8139_tcp_last_ack], eax
-
-    mov al, [esi + 47]
-    mov [rtl8139_tcp_last_flags], al
+    movzx edx, byte [esi + 13]
+    mov [rtl8139_tcp_last_flags], dl
     inc dword [rtl8139_tcp_rx_count]
 
-    test al, 01h
-    jz .no_fin_count
-    inc dword [rtl8139_tcp_fin_rx_count]
-.no_fin_count:
-
-    mov ax, [rtl8139_tcp_last_src_port]
-    cmp ax, [rtl8139_tcp_dst_port]
-    jne .done
-    mov ax, [rtl8139_tcp_last_dst_port]
-    cmp ax, [rtl8139_tcp_src_port]
-    jne .done
-
-    ; If this packet belongs to the active TCP flow, compute payload length.
-    ; ESI points to Ethernet frame start.
-    ; IPv4 total length: [esi+16..17]
-    movzx eax, byte [esi + 16]
-    shl eax, 8
-    movzx edx, byte [esi + 17]
-    or eax, edx
-
-    ; IPv4 header length = low nibble of [esi+14] * 4
-    movzx ebx, byte [esi + 14]
-    and ebx, 0Fh
-    shl ebx, 2
-
-    cmp eax, ebx
-    jbe .check_synack
-    sub eax, ebx
-
-    ; TCP header length = high nibble of TCP data offset byte * 4
-    ; TCP starts at Ethernet 14 + IPv4 header length.
-    movzx ecx, byte [esi + 46]
-    shr ecx, 4
-    shl ecx, 2
-
-    cmp eax, ecx
-    jbe .check_synack
-    sub eax, ecx
-
-    cmp eax, 0
-    je .check_synack
-
-    ; Store real TCP payload length for ACK calculation.
-    mov [rtl8139_tcp_last_payload_wire_len], ax
-
-    ; Store a full standard Ethernet TCP segment, not a truncated prefix.
-    cmp eax, 1460
-    ja .done
-
-.payload_len_ok:
-    mov [rtl8139_tcp_last_payload_len], ax
-    inc dword [rtl8139_tcp_data_rx_count]
-
-    ; Payload pointer = frame + 14 + ip_header_len + tcp_header_len
-    mov edx, esi
-    add edx, 14
-    add edx, ebx
-    add edx, ecx
-
-    push esi
-    mov esi, edx
-    mov edi, rtl8139_tcp_payload_buffer
-    mov ecx, eax
-
-.copy_payload:
-    cmp ecx, 0
-    je .payload_done
-    lodsb
-    stosb
-    dec ecx
-    jmp .copy_payload
-
-.payload_done:
-    mov byte [edi], 0
-    pop esi
-
-.check_synack:
+    mov ebx, [esi + 4]
+    bswap ebx                       ; SEG.SEQ
+    mov eax, [esi + 8]
+    bswap eax                       ; SEG.ACK
+    mov ecx, ebp
+    sub ecx, edi                    ; payload bytes
+    mov [rtl8139_tcp_last_payload_wire_len], cx
     cmp byte [rtl8139_tcp_state], TCP_STATE_SYN_SENT
+    je .syn_sent
+
+    ; Sequence-space comparisons use signed differences to allow wrap.
+    mov ebp, ebx
+    sub ebp, [rtl8139_tcp_rcv_nxt]
+    test dl, 04h
+    jnz .connected_rst
+    test dl, 02h
+    jnz .ack_only                  ; repeated SYN/SYN-ACK
+    test dl, 10h
+    jz .done
+    test ebp, ebp
+    jg .ack_only                   ; discard a gap without advancing RCV.NXT
+    neg ebp                        ; bytes overlapping the received prefix
+    cmp ebp, ecx
+    ja .ack_only
+
+    mov ebx, eax
+    sub ebx, [rtl8139_tcp_snd_nxt]
+    jg .ack_only                   ; acknowledges unsent data
+    mov ebx, eax
+    sub ebx, [rtl8139_tcp_snd_una]
+    jl .old_ack
+    mov [rtl8139_tcp_snd_una], eax
+    mov ax, [esi + 14]
+    xchg al, ah
+    mov [rtl8139_tcp_peer_window], ax
+.old_ack:
+    cmp byte [rtl8139_tcp_state], TCP_STATE_LAST_ACK
+    je .last_ack
+
+    sub ecx, ebp                    ; discard any duplicate prefix
+    add edi, ebp
+    add esi, edi                    ; first new byte
+    mov eax, TCP_RX_CAP
+    sub eax, [rtl8139_tcp_rx_used]
+    cmp ecx, eax
+    ja .ack_only                    ; retain current receive window
+    test ecx, ecx
+    jnz .queue_data
+    test dl, 01h
+    jnz .fin
+    test ebp, ebp
+    jnz .ack_only                   ; empty suffix of duplicate data
+    jmp .done                      ; ordinary ACK does not need a reply
+.queue_data:
+    push edx
+    mov edi, [rtl8139_tcp_rx_head]
+    add edi, [rtl8139_tcp_rx_used]
+    and edi, TCP_RX_CAP - 1
+    add [rtl8139_tcp_rx_used], ecx
+    add [rtl8139_tcp_rcv_nxt], ecx
+    inc dword [rtl8139_tcp_data_rx_count]
+.copy:
+    lodsb
+    mov [rtl8139_tcp_rx_fifo + edi], al
+    inc edi
+    and edi, TCP_RX_CAP - 1
+    loop .copy
+    pop edx
+    test dl, 01h
+    jnz .fin
+.ack_only:
+    call rtl8139_tcp_send_ack
+    inc dword [rtl8139_tcp_data_ack_tx_count]
+    jmp .done
+.fin:
+    inc dword [rtl8139_tcp_rcv_nxt]
+    inc dword [rtl8139_tcp_fin_rx_count]
+    mov byte [rtl8139_tcp_rx_fin], 1
+    mov byte [rtl8139_tcp_state], TCP_STATE_LAST_ACK
+    xor ecx, ecx
+    mov al, 11h                    ; passive close, FIN acknowledges peer FIN
+    call rtl8139_tcp_transmit
+    inc dword [rtl8139_tcp_snd_nxt]
+    inc dword [rtl8139_tcp_fin_ack_tx_count]
+    jmp .done
+.last_ack:
+    mov eax, [rtl8139_tcp_snd_una]
+    cmp eax, [rtl8139_tcp_snd_nxt]
     jne .done
-    mov eax, [rtl8139_tcp_seq]
-    inc eax
-    cmp eax, [rtl8139_tcp_last_ack]
+    mov byte [rtl8139_tcp_state], TCP_STATE_CLOSED
+    jmp .done
+.connected_rst:
+    test ebp, ebp
+    jnz .done
+    inc dword [rtl8139_tcp_rst_count]
+    mov byte [rtl8139_tcp_state], TCP_STATE_CLOSED
+    mov dword [rtl8139_tcp_rx_used], 0
+    jmp .done
+.syn_sent:
+    test dl, 10h
+    jz .done
+    cmp eax, [rtl8139_tcp_snd_nxt]
     jne .done
-    mov al, [rtl8139_tcp_last_flags]
-    test al, 04h
-    jnz .rst
-    and al, 12h
-    cmp al, 12h
+    test dl, 04h
+    jnz .refused
+    and dl, 13h
+    cmp dl, 12h
     jne .done
+    mov [rtl8139_tcp_snd_una], eax
+    mov ax, [esi + 14]
+    xchg al, ah
+    mov [rtl8139_tcp_peer_window], ax
+    inc ebx                        ; SYN occupies one sequence number
+    mov [rtl8139_tcp_rcv_nxt], ebx
     inc dword [rtl8139_tcp_synack_count]
     jmp .done
-.rst:
+.refused:
     inc dword [rtl8139_tcp_rst_count]
-
 .done:
     popad
+    ret
+
+; EBX = packet offset, EDX = packet length. Return a contiguous frame in ESI.
+rtl8139_rx_frame:
+    lea esi, [rtl8139_rx_buffer + ebx + 4]
+    test dword [rtl8139_rcr_value], RTL8139_RCR_WRAP
+    jnz .done                       ; this mode spills past the ring end
+    push ecx
+    mov ecx, 8192 - 4
+    sub ecx, ebx                    ; bytes before ring wrap
+    cmp edx, ecx
+    jbe .restore
+    push edi
+    mov edi, rtl8139_rx_wrapped_frame
+    push edx
+    sub edx, ecx
+    cld
+    rep movsb
+    mov esi, rtl8139_rx_buffer
+    mov ecx, edx
+    rep movsb
+    pop edx
+    pop edi
+    mov esi, rtl8139_rx_wrapped_frame
+.restore:
+    pop ecx
+.done:
     ret
 
 rtl8139_rx_advance_current:
@@ -5422,7 +5076,7 @@ rtl8139_print_tls_handshake_name:
 rtl8139_print_tls_serverhello_fields:
     pushad
 
-    ; EDI = TLS record offset in rtl8139_tcp_payload_buffer.
+    ; EDI = TLS record offset in rtl8139_tls_record_buffer.
     ; TLS record header = 5 bytes.
     ; Handshake header = 4 bytes.
     ; ServerHello body starts at EDI + 9.
@@ -5436,9 +5090,9 @@ rtl8139_print_tls_serverhello_fields:
     add eax, 9
     cmp eax, ecx
     ja .short
-    movzx eax, byte [rtl8139_tcp_payload_buffer + edi + 3]
+    movzx eax, byte [rtl8139_tls_record_buffer + edi + 3]
     shl eax, 8
-    mov al, [rtl8139_tcp_payload_buffer + edi + 4]
+    mov al, [rtl8139_tls_record_buffer + edi + 4]
     cmp eax, 4
     jb .short
     cmp eax, 384
@@ -5448,11 +5102,11 @@ rtl8139_print_tls_serverhello_fields:
     add ebx, eax
     cmp ebx, ecx
     ja .short
-    movzx edx, byte [rtl8139_tcp_payload_buffer + edi + 6]
+    movzx edx, byte [rtl8139_tls_record_buffer + edi + 6]
     shl edx, 8
-    mov dl, [rtl8139_tcp_payload_buffer + edi + 7]
+    mov dl, [rtl8139_tls_record_buffer + edi + 7]
     shl edx, 8
-    mov dl, [rtl8139_tcp_payload_buffer + edi + 8]
+    mov dl, [rtl8139_tls_record_buffer + edi + 8]
     add edx, 4
     cmp edx, eax
     jne .short
@@ -5467,15 +5121,15 @@ rtl8139_print_tls_serverhello_fields:
 
     mov esi, rtl8139_tls_sh_legacy_msg
     call pm_print_string
-    movzx eax, byte [rtl8139_tcp_payload_buffer + edi + 9]
+    movzx eax, byte [rtl8139_tls_record_buffer + edi + 9]
     shl eax, 8
-    movzx edx, byte [rtl8139_tcp_payload_buffer + edi + 10]
+    movzx edx, byte [rtl8139_tls_record_buffer + edi + 10]
     or eax, edx
     call pm_print_hex32
     call pm_newline
 
     ; session_id_len at body + 34 = EDI + 43
-    movzx ebx, byte [rtl8139_tcp_payload_buffer + edi + 43]
+    movzx ebx, byte [rtl8139_tls_record_buffer + edi + 43]
 
     ; cipher_suite offset = body + 35 + session_id_len = EDI + 44 + sid_len
     mov edx, edi
@@ -5490,9 +5144,9 @@ rtl8139_print_tls_serverhello_fields:
 
     mov esi, rtl8139_tls_sh_cipher_msg
     call pm_print_string
-    movzx eax, byte [rtl8139_tcp_payload_buffer + edx]
+    movzx eax, byte [rtl8139_tls_record_buffer + edx]
     shl eax, 8
-    movzx ebx, byte [rtl8139_tcp_payload_buffer + edx + 1]
+    movzx ebx, byte [rtl8139_tls_record_buffer + edx + 1]
     or eax, ebx
     mov [rtl8139_tls_selected_cipher], ax
     call pm_print_hex32
@@ -5503,9 +5157,9 @@ rtl8139_print_tls_serverhello_fields:
 
     mov esi, rtl8139_tls_sh_extlen_msg
     call pm_print_string
-    movzx eax, byte [rtl8139_tcp_payload_buffer + edx]
+    movzx eax, byte [rtl8139_tls_record_buffer + edx]
     shl eax, 8
-    movzx ebx, byte [rtl8139_tcp_payload_buffer + edx + 1]
+    movzx ebx, byte [rtl8139_tls_record_buffer + edx + 1]
     or eax, ebx
     mov [rtl8139_tls_sh_ext_len], eax
     call pm_print_uint32
@@ -5531,7 +5185,7 @@ rtl8139_print_tls_serverhello_fields:
     jne .short
     cmp dword [rtl8139_tls_server_key_share_len], 32
     jne .short
-    lea esi, [rtl8139_tcp_payload_buffer + edi + 5]
+    lea esi, [rtl8139_tls_record_buffer + edi + 5]
     mov edi, tls_serverhello_saved
     mov ecx, [tls_serverhello_candidate_len]
     mov [tls_serverhello_saved_len], ecx
@@ -5564,15 +5218,15 @@ rtl8139_parse_tls_serverhello_extensions:
     cmp ebx, [rtl8139_tls_sh_ext_end]
     ja .done
 
-    movzx eax, byte [rtl8139_tcp_payload_buffer + edx]
+    movzx eax, byte [rtl8139_tls_record_buffer + edx]
     shl eax, 8
-    movzx ecx, byte [rtl8139_tcp_payload_buffer + edx + 1]
+    movzx ecx, byte [rtl8139_tls_record_buffer + edx + 1]
     or eax, ecx
     mov [rtl8139_tls_sh_ext_type], ax
 
-    movzx eax, byte [rtl8139_tcp_payload_buffer + edx + 2]
+    movzx eax, byte [rtl8139_tls_record_buffer + edx + 2]
     shl eax, 8
-    movzx ecx, byte [rtl8139_tcp_payload_buffer + edx + 3]
+    movzx ecx, byte [rtl8139_tls_record_buffer + edx + 3]
     or eax, ecx
     mov [rtl8139_tls_sh_cur_ext_len], eax
 
@@ -5623,9 +5277,9 @@ rtl8139_parse_tls_serverhello_extensions:
 
     mov edx, [rtl8139_tls_sh_ext_ptr]
     add edx, 4
-    movzx eax, byte [rtl8139_tcp_payload_buffer + edx]
+    movzx eax, byte [rtl8139_tls_record_buffer + edx]
     shl eax, 8
-    movzx ecx, byte [rtl8139_tcp_payload_buffer + edx + 1]
+    movzx ecx, byte [rtl8139_tls_record_buffer + edx + 1]
     or eax, ecx
     mov [rtl8139_tls_selected_version], ax
 
@@ -5644,15 +5298,15 @@ rtl8139_parse_tls_serverhello_extensions:
     mov edx, [rtl8139_tls_sh_ext_ptr]
     add edx, 4
 
-    movzx eax, byte [rtl8139_tcp_payload_buffer + edx]
+    movzx eax, byte [rtl8139_tls_record_buffer + edx]
     shl eax, 8
-    movzx ecx, byte [rtl8139_tcp_payload_buffer + edx + 1]
+    movzx ecx, byte [rtl8139_tls_record_buffer + edx + 1]
     or eax, ecx
     mov [rtl8139_tls_selected_group], ax
 
-    movzx eax, byte [rtl8139_tcp_payload_buffer + edx + 2]
+    movzx eax, byte [rtl8139_tls_record_buffer + edx + 2]
     shl eax, 8
-    movzx ecx, byte [rtl8139_tcp_payload_buffer + edx + 3]
+    movzx ecx, byte [rtl8139_tls_record_buffer + edx + 3]
     or eax, ecx
     mov [rtl8139_tls_server_key_share_len], eax
 
@@ -5681,7 +5335,7 @@ rtl8139_parse_tls_serverhello_extensions:
     jb .advance
 
     add edx, 4
-    mov esi, rtl8139_tcp_payload_buffer
+    mov esi, rtl8139_tls_record_buffer
     add esi, edx
     mov edi, rtl8139_tls_server_pubkey
     mov ecx, 32
@@ -5758,27 +5412,27 @@ rtl8139_print_tls_payload_info:
 
     mov esi, rtl8139_tls_type_msg
     call pm_print_string
-    movzx eax, byte [rtl8139_tcp_payload_buffer + edi]
+    movzx eax, byte [rtl8139_tls_record_buffer + edi]
     call pm_print_hex32
     call pm_newline
 
-    mov al, [rtl8139_tcp_payload_buffer + edi]
+    mov al, [rtl8139_tls_record_buffer + edi]
     call rtl8139_print_tls_type_name
 
     mov esi, rtl8139_tls_version_msg
     call pm_print_string
-    movzx eax, byte [rtl8139_tcp_payload_buffer + edi + 1]
+    movzx eax, byte [rtl8139_tls_record_buffer + edi + 1]
     shl eax, 8
-    movzx edx, byte [rtl8139_tcp_payload_buffer + edi + 2]
+    movzx edx, byte [rtl8139_tls_record_buffer + edi + 2]
     or eax, edx
     call pm_print_hex32
     call pm_newline
 
     mov esi, rtl8139_tls_len_msg
     call pm_print_string
-    movzx eax, byte [rtl8139_tcp_payload_buffer + edi + 3]
+    movzx eax, byte [rtl8139_tls_record_buffer + edi + 3]
     shl eax, 8
-    movzx edx, byte [rtl8139_tcp_payload_buffer + edi + 4]
+    movzx edx, byte [rtl8139_tls_record_buffer + edi + 4]
     or eax, edx
     push eax
     call pm_print_uint32
@@ -5786,7 +5440,7 @@ rtl8139_print_tls_payload_info:
     pop eax                              ; EAX = tls record len
 
     ; If record type is handshake and payload has byte 5, print handshake type.
-    cmp byte [rtl8139_tcp_payload_buffer + edi], 16h
+    cmp byte [rtl8139_tls_record_buffer + edi], 16h
     jne .advance
 
     mov edx, edi
@@ -5797,7 +5451,7 @@ rtl8139_print_tls_payload_info:
 
     mov esi, rtl8139_tls_handshake_msg
     call pm_print_string
-    movzx edx, byte [rtl8139_tcp_payload_buffer + edi + 5]
+    movzx edx, byte [rtl8139_tls_record_buffer + edi + 5]
     push eax
     mov eax, edx
     call pm_print_hex32
@@ -5834,10 +5488,6 @@ rtl8139_print_tcp_payload_ascii:
 
     mov esi, rtl8139_tcp_payload_buffer
     movzx ecx, word [rtl8139_tcp_last_payload_len]
-
-    cmp ecx, 255
-    jbe .loop
-    mov ecx, 255
 
 .loop:
     cmp ecx, 0
@@ -6060,10 +5710,10 @@ rtl8139_pci_cmd_unknown_msg db 'PCI CMD: unknown',13,0
 ; Added for GhostNet TCP v0.2a
 ; ============================================================
 
-rtl8139_tcp_dst_port_8080_text db '8080',0
 rtl8139_tcp_data_tx_msg db 'data_tx=',0
 rtl8139_tcp_not_established_msg db 'TCP failed: not established',13,0
 rtl8139_tcp_data_sent_msg db 'TCP data sent',13,0
+rtl8139_tcp_send_failed_msg db 'TCP send failed',13,0
 
 rtl8139_tcp_http_get_payload:
     db 'GET / HTTP/1.0',13,10
@@ -6082,10 +5732,12 @@ rtl8139_tcprecv_msg db 'TCP RX data',13,0
 rtl8139_tcprecv_len_msg db 'len=',0
 rtl8139_tcprecv_none_msg db 'TCP RX data: none',13,0
 rtl8139_tcp_payload_buffer times 1461 db 0
+rtl8139_tls_record_used dw 0
+rtl8139_tls_record_buffer times TCP_MSS db 0
+rtl8139_tls_record_limit_msg db 'TLS record exceeds diagnostic buffer',13,0
 
 ; TCP data ACK messages
 rtl8139_tcp_data_ack_tx_msg db 'data_ack_tx=',0
-rtl8139_tcp_data_ack_sent_msg db 'TCP data ACK sent',13,0
 
 ; TCP receive-all state/messages
 rtl8139_tcprecvall_remaining db 0
@@ -6095,7 +5747,6 @@ rtl8139_tcprecvall_done_msg db 'TCP RX all done',13,0
 ; TCP FIN/close messages
 rtl8139_tcp_fin_rx_msg db 'fin_rx=',0
 rtl8139_tcp_fin_ack_tx_msg db 'fin_ack_tx=',0
-rtl8139_tcp_fin_ack_sent_msg db 'TCP FIN ACK sent',13,0
 rtl8139_tcp_fin_closed_msg db 'TCP state: CLOSED',13,0
 
 ; GhostTLS TCP transport messages
@@ -6103,7 +5754,6 @@ rtl8139_tls_clienthello_sent_msg db 'TLS ClientHello sent',13,0
 rtl8139_tlstest_msg db 'GhostTLS test',13,0
 rtl8139_tlstest_press_key_msg db '-- press key --',13,0
 
-rtl8139_tcp_dst_port_4433_text db '4433',0
 
 ; GhostTLS receive parser messages
 rtl8139_tls_record_msg db 'TLS record',13,0
@@ -6112,7 +5762,6 @@ rtl8139_tls_version_msg db 'version=',0
 rtl8139_tls_len_msg db 'tls_len=',0
 rtl8139_tls_handshake_msg db 'handshake=',0
 rtl8139_tls_short_msg db 'TLS record: too short',13,0
-rtl8139_tlsrecv_done_msg db 'TLS RX done',13,0
 
 rtl8139_tcp_payload_wire_len_msg db 'payload_wire_len=',0
 

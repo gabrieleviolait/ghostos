@@ -18,7 +18,7 @@ The project is developed as a learning and research platform to explore how mode
 | RTL8139 Driver              | ✅ Working      |
 | ARP / IPv4 / ICMP           | ✅ Working      |
 | UDP                         | ✅ Working      |
-| TCP Client Flow             | ✅ Working      |
+| TCP Client Flow             | ✅ Local QEMU tests |
 | SHA-256                     | ✅ Working      |
 | HMAC-SHA256                 | ✅ Working      |
 | HKDF-SHA256                 | ✅ Working      |
@@ -164,7 +164,7 @@ GhostOS is currently in an experimental phase.
 
 The networking stack is functional for low-level communication testing and now includes a minimal TCP client flow over the RTL8139 driver in QEMU user networking.
 
-GhostNet currently supports ARP gateway discovery, ICMP ping testing, TCP connection establishment, HTTP `GET / HTTP/1.0` payload transmission, TCP payload receive/dump, multi-segment receive loops, ACKs for received payload data, and FIN close handling. This has been validated against a local Python HTTP server on `10.0.2.2:8080`.
+GhostNet supports ARP gateway discovery, ICMP ping testing, and a single TCP client connection with an ordered receive stream. The QEMU test checks a delayed HTTP response over 10 KB, outbound IPv4 and TCP checksums, passive FIN close, a refused connection, and SYN retries followed by timeout.
 
 The cryptographic subsystem now includes RFC7748-validated X25519, RFC5869-validated HKDF-SHA256, real GhostTLS X25519 key exchange, transcript hash construction, TLS 1.3 handshake secret derivation, traffic secret derivation, selected cipher reporting, and a TLS record parser capable of extracting ServerHello extensions. The current TLS path has negotiated ChaCha20-Poly1305 with `selected_cipher=0x1303`; the next block is handshake key/IV derivation and ChaCha20-Poly1305 record protection groundwork.
 
@@ -424,6 +424,20 @@ Run:
 ```bash
 make run
 ```
+
+Run the local TCP regression with QEMU and Python 3.9 or newer. The test starts its own loopback HTTP listener on an ephemeral port and saves Ethernet captures in `build/`.
+
+```bash
+make test-tcp
+```
+
+On Windows, with an image already built and the listener and QEMU both running on Windows:
+
+```powershell
+python tests/qemu_tcp.py --qemu 'C:\Program Files\qemu\qemu-system-i386.exe'
+```
+
+For manual diagnostics, `tcpconnect 10.0.2.2 PORT` connects to the QEMU user-network host address. With Windows QEMU, bind the test server on Windows loopback or forward the chosen port to the WSL listener. QEMU's `restrict=on` blocks ordinary connections to the host. [QEMU user networking](https://www.qemu.org/docs/master/system/invocation.html#hxtool-8)
 
 Or manually:
 

@@ -1,4 +1,4 @@
-name: GhostOS build and crypto tests
+name: GhostOS build and tests
 on:
   push:
   pull_request:
@@ -9,7 +9,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y nasm binutils
+      - run: sudo apt-get update && sudo apt-get install -y nasm binutils qemu-system-x86
       - run: make img
       - run: make test-crypto
         if: always()
+      - run: make test-tcp

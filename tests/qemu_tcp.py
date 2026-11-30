@@ -14,10 +14,10 @@ from pathlib import Path
 
 
 class Qemu:
-    def __init__(self, executable, image, capture, *, restricted=False):
+    def __init__(self, executable, image, capture, *, restricted=False, cpu='qemu32'):
         backend = 'user,id=net,restrict=on' if restricted else 'user,id=net'
         self.process = subprocess.Popen(
-            [executable, '-display', 'none', '-monitor', 'none', '-serial', 'none',
+            [executable, '-cpu', cpu, '-display', 'none', '-monitor', 'none', '-serial', 'none',
              '-qmp', 'stdio', '-boot', 'a',
              '-drive', f'file={image},format=raw,if=floppy,snapshot=on',
              '-netdev', backend, '-device', 'rtl8139,netdev=net',

@@ -18,12 +18,17 @@ poly1305_mac:
     ; EBX = message len
     ; EDI = tag output ptr, 16 bytes
     pushad
+    call poly1305_init
+    xor ecx, ecx
+    call poly1305_update_blocks
+    call poly1305_final
+    popad
+    ret
 
+; ESI = one-time key. The key remains live until poly1305_final.
+poly1305_init:
+    pushad
     mov [poly1305_key_ptr], esi
-    mov [poly1305_msg_ptr], edx
-    mov [poly1305_msg_len], ebx
-    mov [poly1305_out_ptr], edi
-
     call poly1305_load_r
 
     xor eax, eax
@@ -32,6 +37,16 @@ poly1305_mac:
     mov [poly1305_h2], eax
     mov [poly1305_h3], eax
     mov [poly1305_h4], eax
+    popad
+    ret
+
+; EDX = data, EBX = length, ECX = 1 to zero-pad the input to 16 bytes.
+; Each call consumes complete blocks and optionally a final partial block.
+poly1305_update_blocks:
+    pushad
+    mov [poly1305_msg_ptr], edx
+    mov [poly1305_msg_len], ebx
+    mov [poly1305_pad_input], ecx
 
 .next_block:
     cmp dword [poly1305_msg_len], 0
@@ -58,6 +73,10 @@ poly1305_mac:
     rep movsb
 
     mov eax, [poly1305_take_len]
+    cmp dword [poly1305_pad_input], 0
+    je .append_one
+    mov eax, 16
+.append_one:
     mov byte [poly1305_block + eax], 1
 
     call poly1305_add_block
@@ -69,8 +88,14 @@ poly1305_mac:
     jmp .next_block
 
 .finish:
-    call poly1305_finish
+    popad
+    ret
 
+; EDI = tag output.
+poly1305_final:
+    pushad
+    mov [poly1305_out_ptr], edi
+    call poly1305_finish
     popad
     ret
 
@@ -159,7 +184,10 @@ poly1305_add_block:
     and eax, POLY1305_MASK26
 
     cmp dword [poly1305_take_len], 16
-    jne .no_hibit
+    je .full_block
+    cmp dword [poly1305_pad_input], 0
+    je .no_hibit
+.full_block:
     add eax, 01000000h
 
 .no_hibit:
@@ -568,6 +596,7 @@ poly1305_msg_ptr dd 0
 poly1305_msg_len dd 0
 poly1305_out_ptr dd 0
 poly1305_take_len dd 0
+poly1305_pad_input dd 0
 
 poly1305_r0 dd 0
 poly1305_r1 dd 0

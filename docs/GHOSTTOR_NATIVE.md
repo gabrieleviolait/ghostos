@@ -11,8 +11,13 @@ not claimed yet.
 - Preserve the exact complete ServerHello handshake message; exclude TLS
   record headers from transcript hashing.
 - Reject an all-zero X25519 result.
-- Bounded authenticated AEAD open and TLS handshake record opening; reject
-  modified tags before exposing plaintext. Record limit is 1536 bytes.
+- TLS reads complete records from the ordered TCP stream, including protected
+  records up to the TLS 1.3 wire limit. Invalid tags are rejected before
+  plaintext is exposed. The server-flight diagnostic reassembles handshake
+  messages across record boundaries and verifies the server Finished.
+- `make test-tls` drives the guest over QMP and uses an OpenSSL loopback server.
+  It checks a split ServerHello, a certificate spanning records, successful
+  server Finished verification, and rejection of a modified AEAD tag.
 - Assembly test harness: RFC 8439 ciphertext/tag, tamper rejection,
   TLS sequence nonce, padding, truncated record, wrong sequence and bad tag.
 
@@ -29,8 +34,9 @@ The reserved kernel region is now 224 sectors (BPB 225 reserved sectors); the bo
    unacknowledged data, and exposes a bounded ordered byte stream. It discards
    gaps and requests retransmission with cumulative ACKs. `make test-tcp`
    verifies local HTTP, SYN retries, timeout, RST and passive FIN close in QEMU.
-2. Complete TLS records (up to protocol limits), handshake reassembly,
-   certificate/signature verification, Finished and application traffic.
+2. Verify certificate trust and the server CertificateVerify signature. The
+   diagnostic currently closes after checking the server Finished. Client
+   Finished and application traffic remain pending.
 3. Tor TLS channel handshake with VERSIONS, CERTS, AUTH_CHALLENGE and NETINFO;
    verify relay identities, not merely IP addresses.
 4. Authenticated directory consensus and descriptors with freshness checks.

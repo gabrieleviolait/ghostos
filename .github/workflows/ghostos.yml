@@ -9,8 +9,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y nasm binutils qemu-system-x86
+      - run: sudo apt-get update && sudo apt-get install -y nasm binutils qemu-system-x86 openssl
       - run: make img
       - run: make test-crypto
         if: always()
-      - run: make test-tcp
+      - run: make test-tcp test-tls

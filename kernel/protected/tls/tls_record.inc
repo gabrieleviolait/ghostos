@@ -1,9 +1,10 @@
-; GhostTLS authenticated record opener, bounded diagnostic primitive.
-; ESI = record, ECX = available byte count, EDI = output (1536 bytes).
+; GhostTLS authenticated server handshake record opener.
+; ESI = record, ECX = available byte count, EDI = output (may alias ciphertext).
 ; EAX:EDX = sequence number high:low (host order).
 ; Server handshake key/IV must have been derived. CF on failure.
 ; On success EAX = content length, EDX = inner ContentType.
-; Does not manage sequence numbers, stream reassembly or TLS state.
+TLS_RECORD_MAX_CIPHERTEXT equ AEAD_OPEN_MAX_CT + 16
+TLS_RECORD_MAX_PLAINTEXT equ 1 << 14
 [BITS 32]
 tls_open_server_handshake_record:
     pushad
@@ -20,7 +21,7 @@ tls_open_server_handshake_record:
     mov bl, [esi + 4]
     cmp ebx, 17
     jb .fail
-    cmp ebx, AEAD_OPEN_MAX_CT + 16
+    cmp ebx, TLS_RECORD_MAX_CIPHERTEXT
     ja .fail
     sub ecx, 5
     cmp ebx, ecx
@@ -55,6 +56,8 @@ tls_open_server_handshake_record:
     movzx edx, byte [edi + ecx]
     test edx, edx
     jz .strip
+    cmp ecx, TLS_RECORD_MAX_PLAINTEXT
+    ja .bad_inner
     cmp edx, 16h
     je .ok
     cmp edx, 15h

@@ -156,7 +156,7 @@ This branch hardens the unfinished native TLS implementation: hardware-backed ep
 
 QEMU must expose RDRAND to use the new network ClientHello (try `-cpu max` or a compatible accelerated CPU). There is deliberately no deterministic fallback.
 
-The record opener is not wired to a reassembled TCP stream yet. Tor relay identity verification, TLS Finished, application traffic, directory verification, multi-hop circuits, and terminal HTTP navigation remain unimplemented. **This branch is not a functional Tor client or anonymity system.**
+The native TLS diagnostic reads and authenticates the TLS 1.3 server records over TCP and checks the server Finished against the handshake transcript. It closes after that check while certificate trust and CertificateVerify remain pending. Client Finished, TLS application traffic, Tor relay identity, directory verification, multi-hop circuits, and terminal HTTP navigation remain unimplemented.
 
 ## Development Status
 
@@ -430,6 +430,9 @@ Run the local TCP regression with QEMU and Python 3.9 or newer. The test starts 
 ```bash
 make test-tcp
 ```
+
+`make test-tls` uses OpenSSL on loopback and a QEMU CPU with RDRAND to
+exercise the guest's TLS 1.3 server-flight diagnostic.
 
 On Windows, with an image already built and the listener and QEMU both running on Windows:
 

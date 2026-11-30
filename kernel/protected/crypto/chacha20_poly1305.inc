@@ -252,64 +252,42 @@ aead_mac_chacha_block times 64 db 0
 aead_mac_input times AEAD_MAC_TEST_INPUT_LEN db 0
 aead_mac_test_tag times 16 db 0
 
-; Bounded AEAD open (RFC 8439). Suitable for TLS record experiments;
-; not yet the full 16 KiB TLS record layer. Single caller, non-reentrant.
-; ESI -> descriptor of eight dwords:
-; key, nonce, aad, aad_len, ciphertext, ciphertext_len, tag, output.
-; AAD <= 16, ciphertext <= 1536. Output capacity >= ciphertext_len.
-; Output may alias ciphertext, not the scratch space. On CF=1 the
-; output is untouched. All registers preserved. No plaintext before MAC.
-AEAD_OPEN_MAX_CT equ 1536
-AEAD_OPEN_MAC_CAP equ 16 + AEAD_OPEN_MAX_CT + 16
+; AEAD open (RFC 8439), with a ciphertext limit sized for TLS 1.3.
+; ESI -> eight dwords: key, nonce, aad, aad_len, ciphertext,
+; ciphertext_len, tag, output. Output capacity >= ciphertext_len.
+; Output may alias ciphertext. On CF=1 the output is untouched.
+; Single caller, non-reentrant. All registers preserved.
+AEAD_OPEN_MAX_CT equ (1 << 14) + 256 - 16
 
 aead_open:
     pushad
     cld
     mov ebp, esi
-    cmp dword [ebp + 12], 16
-    ja .fail
     cmp dword [ebp + 20], AEAD_OPEN_MAX_CT
     ja .fail
     ; Poly1305 input: AAD, pad16, ciphertext, pad16, two LE64 lengths.
-    mov edi, aead_open_mac
-    xor eax, eax
-    mov ecx, AEAD_OPEN_MAC_CAP
-    rep stosb
-    mov esi, [ebp + 8]
-    mov edi, aead_open_mac
-    mov ecx, [ebp + 12]
-    rep movsb
-    mov eax, [ebp + 12]
-    add eax, 15
-    and eax, -16
-    lea edi, [aead_open_mac + eax]
-    mov esi, [ebp + 16]
-    mov ecx, [ebp + 20]
-    rep movsb
-    mov eax, [ebp + 20]
-    add eax, 15
-    and eax, -16
-    add eax, [ebp + 12]
-    add eax, 15
-    and eax, -16
-    lea edi, [aead_open_mac + eax]
-    mov edx, [ebp + 12]
-    mov [edi], edx
-    mov edx, [ebp + 20]
-    mov [edi + 8], edx
-    add eax, 16
-    mov [aead_open_mac_len], eax
-    ; Derive one-time Poly1305 key using counter 0.
     mov esi, [ebp]
     mov edx, [ebp + 4]
     xor eax, eax
     mov edi, aead_open_block
     call chacha20_block
     mov esi, aead_open_block
-    mov edx, aead_open_mac
-    mov ebx, [aead_open_mac_len]
+    call poly1305_init
+    mov edx, [ebp + 8]
+    mov ebx, [ebp + 12]
+    mov [aead_open_lengths], ebx
+    mov ecx, 1
+    call poly1305_update_blocks
+    mov edx, [ebp + 16]
+    mov ebx, [ebp + 20]
+    mov [aead_open_lengths + 8], ebx
+    call poly1305_update_blocks
+    mov edx, aead_open_lengths
+    mov ebx, 16
+    xor ecx, ecx
+    call poly1305_update_blocks
     mov edi, aead_open_tag
-    call poly1305_mac
+    call poly1305_final
     ; Compare all 16 bytes without early exit.
     mov esi, [ebp + 24]
     mov edi, aead_open_tag
@@ -377,9 +355,8 @@ aead_open_clear:
     rep stosb
     ret
 
-aead_open_mac_len dd 0
+aead_open_lengths dq 0, 0
 aead_open_counter dd 0
-aead_open_mac times AEAD_OPEN_MAC_CAP db 0
 aead_open_block times 64 db 0
 aead_open_tag times 16 db 0
 aead_open_test_bad_tag times 16 db 0

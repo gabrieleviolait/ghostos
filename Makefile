@@ -66,3 +66,7 @@ test-crypto: $(BUILD)
 .PHONY: test-tcp
 test-tcp: img
 	$(PYTHON) tests/qemu_tcp.py --qemu "$(QEMU)"
+
+.PHONY: test-tls
+test-tls: img
+	$(PYTHON) -B tests/qemu_tls.py --qemu "$(QEMU)"

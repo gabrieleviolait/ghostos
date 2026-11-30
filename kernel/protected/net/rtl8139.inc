@@ -760,11 +760,11 @@ rtl8139_tcpconnect_cmd:
     call rtl8139_tcp_use_gateway_ip
 
 .port_ok:
+    call tls_cancel_peer_flight
     mov byte [rtl8139_tcp_state], TCP_STATE_CLOSED
     mov dword [rtl8139_tcp_rx_head], 0
     mov dword [rtl8139_tcp_rx_used], 0
     mov byte [rtl8139_tcp_rx_fin], 0
-    mov word [rtl8139_tls_record_used], 0
     cmp byte [rtl8139_initialized], 1
     je .ready
 
@@ -920,8 +920,11 @@ rtl8139_tlshello_cmd:
     ret
 
 .established:
+    cmp byte [tls_peer_phase], TLS_PHASE_STOPPED
+    jne .entropy_failed
     call tls_clienthello_prepare_keyshare
     jc .entropy_failed
+    call tls_reset_peer_flight
     mov esi, tls_clienthello_payload
     mov ecx, tls_clienthello_len
     call rtl8139_tcp_send
@@ -932,7 +935,7 @@ rtl8139_tlshello_cmd:
 .entropy_failed:
     ret
 .send_failed:
-    mov byte [tls_client_ephemeral_ready], 0
+    call tls_cancel_peer_flight
     mov esi, rtl8139_tcp_send_failed_msg
     call pm_print_string
     ret
@@ -964,20 +967,6 @@ rtl8139_tlstest_cmd:
     call rtl8139_tlstest_pause
 
     call rtl8139_tlsrecv_cmd
-
-    cmp word [rtl8139_tls_selected_group], 001Dh
-    jne .skip_shared_secret
-    cmp dword [rtl8139_tls_server_key_share_len], 32
-    jne .skip_shared_secret
-    call tls_derive_shared_secret
-
-.skip_shared_secret:
-    cmp byte [tls_shared_secret_ready], 1
-    jne .skip_handshake_secrets
-    call tls_derive_handshake_secrets
-    call tls_derive_handshake_key_iv
-
-.skip_handshake_secrets:
     call rtl8139_tlstest_pause
 
     call rtl8139_print_tls_selected_cipher_summary
@@ -1053,9 +1042,7 @@ rtl8139_tcprecvall_cmd:
     jmp rtl8139_tcp_receive_diagnostic
 
 rtl8139_tlsrecv_cmd:
-    mov byte [rtl8139_tcprecvall_remaining], 64
-    call rtl8139_tls_receive_records
-    jmp rtl8139_tcp_receive_status
+    jmp tls_receive_server_flight
 
 rtl8139_tcp_receive_diagnostic:
     mov dword [rtl8139_tcprecvall_segments], 0
@@ -1144,43 +1131,6 @@ rtl8139_tcp_read:
     mov [esp + 28], eax
     popad
     ret
-
-; Reassemble bounded cleartext TLS records across TCP reads for the
-; existing ServerHello diagnostics. Keep partial records for the next call.
-rtl8139_tls_receive_records:
-    mov dword [rtl8139_tcprecvall_segments], 0
-.next:
-    movzx ebx, word [rtl8139_tls_record_used]
-    mov ecx, 5
-    cmp ebx, ecx
-    jb .read
-    movzx ecx, word [rtl8139_tls_record_buffer + 3]
-    xchg cl, ch
-    add ecx, 5
-    cmp ecx, TCP_MSS
-    ja .too_large
-    cmp ebx, ecx
-    je .complete
-.read:
-    sub ecx, ebx
-    lea edi, [rtl8139_tls_record_buffer + ebx]
-    call rtl8139_tcp_read
-    test eax, eax
-    jz .done
-    add [rtl8139_tls_record_used], ax
-    jmp .next
-.complete:
-    mov [rtl8139_tcp_last_payload_len], bx
-    call rtl8139_print_tls_payload_info
-    mov word [rtl8139_tls_record_used], 0
-    inc dword [rtl8139_tcprecvall_segments]
-    dec byte [rtl8139_tcprecvall_remaining]
-    jnz .next
-.done:
-    ret
-.too_large:
-    mov esi, rtl8139_tls_record_limit_msg
-    jmp pm_print_string
 
 rtl8139_tcpstat:
     mov esi, rtl8139_tcpstat_msg
@@ -1532,6 +1482,19 @@ rtl8139_tcp_send_ack:
     xor ecx, ecx
     mov al, 10h
     call rtl8139_tcp_transmit
+    popad
+    ret
+
+rtl8139_tcp_abort:
+    pushad
+    cmp byte [rtl8139_tcp_state], TCP_STATE_ESTABLISHED
+    jne .clear
+    xor ecx, ecx
+    mov al, 14h
+    call rtl8139_tcp_transmit
+.clear:
+    mov byte [rtl8139_tcp_state], TCP_STATE_CLOSED
+    mov dword [rtl8139_tcp_rx_used], 0
     popad
     ret
 
@@ -4975,388 +4938,6 @@ rtl8139_rx_discard_to_cbr:
     popad
     ret
 
-rtl8139_print_tls_type_name:
-    pushad
-
-    mov esi, rtl8139_tls_type_name_msg
-    call pm_print_string
-
-    cmp al, 14h
-    je .ccs
-    cmp al, 15h
-    je .alert
-    cmp al, 16h
-    je .handshake
-    cmp al, 17h
-    je .appdata
-
-    mov esi, rtl8139_tls_name_unknown_msg
-    call pm_print_string
-    jmp .done
-
-.ccs:
-    mov esi, rtl8139_tls_name_ccs_msg
-    call pm_print_string
-    jmp .done
-
-.alert:
-    mov esi, rtl8139_tls_name_alert_msg
-    call pm_print_string
-    jmp .done
-
-.handshake:
-    mov esi, rtl8139_tls_name_handshake_msg
-    call pm_print_string
-    jmp .done
-
-.appdata:
-    mov esi, rtl8139_tls_name_appdata_msg
-    call pm_print_string
-
-.done:
-    popad
-    ret
-
-rtl8139_print_tls_handshake_name:
-    pushad
-
-    mov esi, rtl8139_tls_handshake_name_msg
-    call pm_print_string
-
-    cmp al, 01h
-    je .client_hello
-    cmp al, 02h
-    je .server_hello
-    cmp al, 08h
-    je .encrypted_extensions
-    cmp al, 0Bh
-    je .certificate
-    cmp al, 0Fh
-    je .certificate_verify
-    cmp al, 14h
-    je .finished
-
-    mov esi, rtl8139_tls_name_unknown_msg
-    call pm_print_string
-    jmp .done
-
-.client_hello:
-    mov esi, rtl8139_tls_hs_clienthello_msg
-    call pm_print_string
-    jmp .done
-
-.server_hello:
-    mov esi, rtl8139_tls_hs_serverhello_msg
-    call pm_print_string
-    jmp .done
-
-.encrypted_extensions:
-    mov esi, rtl8139_tls_hs_encrypted_extensions_msg
-    call pm_print_string
-    jmp .done
-
-.certificate:
-    mov esi, rtl8139_tls_hs_certificate_msg
-    call pm_print_string
-    jmp .done
-
-.certificate_verify:
-    mov esi, rtl8139_tls_hs_certificate_verify_msg
-    call pm_print_string
-    jmp .done
-
-.finished:
-    mov esi, rtl8139_tls_hs_finished_msg
-    call pm_print_string
-
-.done:
-    popad
-    ret
-
-rtl8139_print_tls_serverhello_fields:
-    pushad
-
-    ; EDI = TLS record offset in rtl8139_tls_record_buffer.
-    ; TLS record header = 5 bytes.
-    ; Handshake header = 4 bytes.
-    ; ServerHello body starts at EDI + 9.
-    movzx ecx, word [rtl8139_tcp_last_payload_len]
-
-    ; Only accept one complete ServerHello handshake message in this
-    ; diagnostic path. Fragmented handshakes need TCP/TLS reassembly.
-    cmp dword [tls_serverhello_saved_len], 0
-    jne .done
-    mov eax, edi
-    add eax, 9
-    cmp eax, ecx
-    ja .short
-    movzx eax, byte [rtl8139_tls_record_buffer + edi + 3]
-    shl eax, 8
-    mov al, [rtl8139_tls_record_buffer + edi + 4]
-    cmp eax, 4
-    jb .short
-    cmp eax, 384
-    ja .short
-    mov ebx, edi
-    add ebx, 5
-    add ebx, eax
-    cmp ebx, ecx
-    ja .short
-    movzx edx, byte [rtl8139_tls_record_buffer + edi + 6]
-    shl edx, 8
-    mov dl, [rtl8139_tls_record_buffer + edi + 7]
-    shl edx, 8
-    mov dl, [rtl8139_tls_record_buffer + edi + 8]
-    add edx, 4
-    cmp edx, eax
-    jne .short
-    mov [tls_serverhello_candidate_len], eax
-    mov ecx, ebx
-
-    ; Need at least up to session_id_len at body + 34.
-    mov eax, edi
-    add eax, 44
-    cmp eax, ecx
-    ja .short
-
-    mov esi, rtl8139_tls_sh_legacy_msg
-    call pm_print_string
-    movzx eax, byte [rtl8139_tls_record_buffer + edi + 9]
-    shl eax, 8
-    movzx edx, byte [rtl8139_tls_record_buffer + edi + 10]
-    or eax, edx
-    call pm_print_hex32
-    call pm_newline
-
-    ; session_id_len at body + 34 = EDI + 43
-    movzx ebx, byte [rtl8139_tls_record_buffer + edi + 43]
-
-    ; cipher_suite offset = body + 35 + session_id_len = EDI + 44 + sid_len
-    mov edx, edi
-    add edx, 44
-    add edx, ebx
-
-    ; Need cipher_suite 2 bytes + compression 1 + extensions_len 2
-    mov eax, edx
-    add eax, 5
-    cmp eax, ecx
-    ja .short
-
-    mov esi, rtl8139_tls_sh_cipher_msg
-    call pm_print_string
-    movzx eax, byte [rtl8139_tls_record_buffer + edx]
-    shl eax, 8
-    movzx ebx, byte [rtl8139_tls_record_buffer + edx + 1]
-    or eax, ebx
-    mov [rtl8139_tls_selected_cipher], ax
-    call pm_print_hex32
-    call pm_newline
-
-    ; extensions length offset = cipher_offset + 3
-    add edx, 3
-
-    mov esi, rtl8139_tls_sh_extlen_msg
-    call pm_print_string
-    movzx eax, byte [rtl8139_tls_record_buffer + edx]
-    shl eax, 8
-    movzx ebx, byte [rtl8139_tls_record_buffer + edx + 1]
-    or eax, ebx
-    mov [rtl8139_tls_sh_ext_len], eax
-    call pm_print_uint32
-    call pm_newline
-
-    ; extensions start after the 2-byte extensions length.
-    add edx, 2
-    mov [rtl8139_tls_sh_ext_start], edx
-    mov eax, [rtl8139_tls_sh_ext_len]
-    add eax, edx
-    mov [rtl8139_tls_sh_ext_end], eax
-    cmp eax, ecx
-    jne .short
-
-    call rtl8139_parse_tls_serverhello_extensions
-
-    ; Keep the exact handshake bytes, independent of subsequent TCP RX.
-    cmp word [rtl8139_tls_selected_version], 0304h
-    jne .short
-    cmp word [rtl8139_tls_selected_cipher], 1303h
-    jne .short
-    cmp word [rtl8139_tls_selected_group], 001Dh
-    jne .short
-    cmp dword [rtl8139_tls_server_key_share_len], 32
-    jne .short
-    lea esi, [rtl8139_tls_record_buffer + edi + 5]
-    mov edi, tls_serverhello_saved
-    mov ecx, [tls_serverhello_candidate_len]
-    mov [tls_serverhello_saved_len], ecx
-    cld
-    rep movsb
-
-    jmp .done
-
-.short:
-    mov esi, rtl8139_tls_sh_short_msg
-    call pm_print_string
-
-.done:
-    popad
-    ret
-
-rtl8139_parse_tls_serverhello_extensions:
-    pushad
-
-    mov esi, rtl8139_tls_sh_extensions_msg
-    call pm_print_string
-
-    mov eax, [rtl8139_tls_sh_ext_start]
-    mov [rtl8139_tls_sh_ext_ptr], eax
-
-.next_ext:
-    mov edx, [rtl8139_tls_sh_ext_ptr]
-    mov ebx, edx
-    add ebx, 4
-    cmp ebx, [rtl8139_tls_sh_ext_end]
-    ja .done
-
-    movzx eax, byte [rtl8139_tls_record_buffer + edx]
-    shl eax, 8
-    movzx ecx, byte [rtl8139_tls_record_buffer + edx + 1]
-    or eax, ecx
-    mov [rtl8139_tls_sh_ext_type], ax
-
-    movzx eax, byte [rtl8139_tls_record_buffer + edx + 2]
-    shl eax, 8
-    movzx ecx, byte [rtl8139_tls_record_buffer + edx + 3]
-    or eax, ecx
-    mov [rtl8139_tls_sh_cur_ext_len], eax
-
-    mov ebx, edx
-    add ebx, 4
-    add ebx, eax
-    cmp ebx, [rtl8139_tls_sh_ext_end]
-    ja .done
-
-    mov esi, rtl8139_tls_sh_ext_msg
-    call pm_print_string
-    mov ax, [rtl8139_tls_sh_ext_type]
-    call rtl8139_print_hex16
-
-    cmp word [rtl8139_tls_sh_ext_type], 002Bh
-    je .print_supported_versions_name
-    cmp word [rtl8139_tls_sh_ext_type], 0033h
-    je .print_key_share_name
-
-    call pm_newline
-    jmp .print_ext_len
-
-.print_supported_versions_name:
-    mov esi, rtl8139_tls_sh_supported_versions_name_msg
-    call pm_print_string
-    jmp .print_ext_len
-
-.print_key_share_name:
-    mov esi, rtl8139_tls_sh_key_share_name_msg
-    call pm_print_string
-
-.print_ext_len:
-    mov esi, rtl8139_tls_sh_ext_len_msg
-    call pm_print_string
-    mov eax, [rtl8139_tls_sh_cur_ext_len]
-    call pm_print_uint32
-    call pm_newline
-
-    cmp word [rtl8139_tls_sh_ext_type], 002Bh
-    je .supported_versions
-    cmp word [rtl8139_tls_sh_ext_type], 0033h
-    je .key_share
-    jmp .advance
-
-.supported_versions:
-    cmp dword [rtl8139_tls_sh_cur_ext_len], 2
-    jb .advance
-
-    mov edx, [rtl8139_tls_sh_ext_ptr]
-    add edx, 4
-    movzx eax, byte [rtl8139_tls_record_buffer + edx]
-    shl eax, 8
-    movzx ecx, byte [rtl8139_tls_record_buffer + edx + 1]
-    or eax, ecx
-    mov [rtl8139_tls_selected_version], ax
-
-    mov esi, rtl8139_tls_sh_selected_version_msg
-    call pm_print_string
-    mov ax, [rtl8139_tls_selected_version]
-    call rtl8139_print_hex16
-    call pm_newline
-    call pm_newline
-    jmp .advance
-
-.key_share:
-    cmp dword [rtl8139_tls_sh_cur_ext_len], 4
-    jb .advance
-
-    mov edx, [rtl8139_tls_sh_ext_ptr]
-    add edx, 4
-
-    movzx eax, byte [rtl8139_tls_record_buffer + edx]
-    shl eax, 8
-    movzx ecx, byte [rtl8139_tls_record_buffer + edx + 1]
-    or eax, ecx
-    mov [rtl8139_tls_selected_group], ax
-
-    movzx eax, byte [rtl8139_tls_record_buffer + edx + 2]
-    shl eax, 8
-    movzx ecx, byte [rtl8139_tls_record_buffer + edx + 3]
-    or eax, ecx
-    mov [rtl8139_tls_server_key_share_len], eax
-
-    mov esi, rtl8139_tls_sh_group_msg
-    call pm_print_string
-    mov ax, [rtl8139_tls_selected_group]
-    call rtl8139_print_hex16
-    cmp word [rtl8139_tls_selected_group], 001Dh
-    jne .group_newline
-    mov esi, rtl8139_tls_sh_x25519_name_msg
-    call pm_print_string
-.group_newline:
-    call pm_newline
-
-    mov esi, rtl8139_tls_sh_key_len_msg
-    call pm_print_string
-    mov eax, [rtl8139_tls_server_key_share_len]
-    call pm_print_uint32
-    call pm_newline
-
-    cmp word [rtl8139_tls_selected_group], 001Dh
-    jne .advance
-    cmp dword [rtl8139_tls_server_key_share_len], 32
-    jne .advance
-    cmp dword [rtl8139_tls_sh_cur_ext_len], 36
-    jb .advance
-
-    add edx, 4
-    mov esi, rtl8139_tls_record_buffer
-    add esi, edx
-    mov edi, rtl8139_tls_server_pubkey
-    mov ecx, 32
-    cld
-    rep movsb
-
-    mov esi, rtl8139_tls_sh_pubkey_saved_msg
-    call pm_print_string
-    call pm_newline
-
-.advance:
-    mov eax, [rtl8139_tls_sh_ext_ptr]
-    add eax, 4
-    add eax, [rtl8139_tls_sh_cur_ext_len]
-    mov [rtl8139_tls_sh_ext_ptr], eax
-    jmp .next_ext
-
-.done:
-    popad
-    ret
-
 rtl8139_print_tls_selected_cipher_summary:
     push eax
     push esi
@@ -5385,102 +4966,6 @@ rtl8139_print_hex16:
 
     pop ebx
     pop eax
-    ret
-
-rtl8139_print_tls_payload_info:
-    pushad
-
-    xor edi, edi                         ; offset inside payload buffer
-
-.next_record:
-    movzx ecx, word [rtl8139_tcp_last_payload_len]
-
-    ; Need at least 5 bytes from current offset.
-    mov eax, edi
-    add eax, 5
-    cmp eax, ecx
-    ja .done
-
-    mov esi, rtl8139_tls_record_msg
-    call pm_print_string
-
-    mov esi, rtl8139_tls_offset_msg
-    call pm_print_string
-    mov eax, edi
-    call pm_print_uint32
-    call pm_newline
-
-    mov esi, rtl8139_tls_type_msg
-    call pm_print_string
-    movzx eax, byte [rtl8139_tls_record_buffer + edi]
-    call pm_print_hex32
-    call pm_newline
-
-    mov al, [rtl8139_tls_record_buffer + edi]
-    call rtl8139_print_tls_type_name
-
-    mov esi, rtl8139_tls_version_msg
-    call pm_print_string
-    movzx eax, byte [rtl8139_tls_record_buffer + edi + 1]
-    shl eax, 8
-    movzx edx, byte [rtl8139_tls_record_buffer + edi + 2]
-    or eax, edx
-    call pm_print_hex32
-    call pm_newline
-
-    mov esi, rtl8139_tls_len_msg
-    call pm_print_string
-    movzx eax, byte [rtl8139_tls_record_buffer + edi + 3]
-    shl eax, 8
-    movzx edx, byte [rtl8139_tls_record_buffer + edi + 4]
-    or eax, edx
-    push eax
-    call pm_print_uint32
-    call pm_newline
-    pop eax                              ; EAX = tls record len
-
-    ; If record type is handshake and payload has byte 5, print handshake type.
-    cmp byte [rtl8139_tls_record_buffer + edi], 16h
-    jne .advance
-
-    mov edx, edi
-    add edx, 6
-    movzx ecx, word [rtl8139_tcp_last_payload_len]
-    cmp edx, ecx
-    ja .advance
-
-    mov esi, rtl8139_tls_handshake_msg
-    call pm_print_string
-    movzx edx, byte [rtl8139_tls_record_buffer + edi + 5]
-    push eax
-    mov eax, edx
-    call pm_print_hex32
-    call pm_newline
-
-    mov al, dl
-    call rtl8139_print_tls_handshake_name
-
-    mov al, dl
-    cmp al, 02h
-    jne .no_serverhello_fields
-    call rtl8139_print_tls_serverhello_fields
-
-.no_serverhello_fields:
-    pop eax
-
-.advance:
-    ; next offset += 5 + tls_len
-    add eax, 5
-    add edi, eax
-
-    ; avoid runaway if malformed zero/huge length wraps weirdly
-    cmp edi, 1460
-    jae .done
-
-    jmp .next_record
-
-.done:
-    popad
     ret
 
 rtl8139_print_tcp_payload_ascii:
@@ -5732,10 +5217,6 @@ rtl8139_tcprecv_msg db 'TCP RX data',13,0
 rtl8139_tcprecv_len_msg db 'len=',0
 rtl8139_tcprecv_none_msg db 'TCP RX data: none',13,0
 rtl8139_tcp_payload_buffer times 1461 db 0
-rtl8139_tls_record_used dw 0
-rtl8139_tls_record_buffer times TCP_MSS db 0
-rtl8139_tls_record_limit_msg db 'TLS record exceeds diagnostic buffer',13,0
-
 ; TCP data ACK messages
 rtl8139_tcp_data_ack_tx_msg db 'data_ack_tx=',0
 
@@ -5756,55 +5237,8 @@ rtl8139_tlstest_press_key_msg db '-- press key --',13,0
 
 
 ; GhostTLS receive parser messages
-rtl8139_tls_record_msg db 'TLS record',13,0
-rtl8139_tls_type_msg db 'type=',0
-rtl8139_tls_version_msg db 'version=',0
-rtl8139_tls_len_msg db 'tls_len=',0
-rtl8139_tls_handshake_msg db 'handshake=',0
-rtl8139_tls_short_msg db 'TLS record: too short',13,0
-
-rtl8139_tcp_payload_wire_len_msg db 'payload_wire_len=',0
-
-rtl8139_tls_offset_msg db 'offset=',0
-
-; GhostTLS readable parser names
-rtl8139_tls_type_name_msg db 'type_name=',0
-rtl8139_tls_handshake_name_msg db 'handshake_name=',0
-rtl8139_tls_name_ccs_msg db 'ChangeCipherSpec',13,0
-rtl8139_tls_name_alert_msg db 'Alert',13,0
-rtl8139_tls_name_handshake_msg db 'Handshake',13,0
-rtl8139_tls_name_appdata_msg db 'ApplicationDataEncrypted',13,0
-rtl8139_tls_name_unknown_msg db 'Unknown',13,0
-rtl8139_tls_hs_clienthello_msg db 'ClientHello',13,0
-rtl8139_tls_hs_serverhello_msg db 'ServerHello',13,0
-rtl8139_tls_hs_encrypted_extensions_msg db 'EncryptedExtensions',13,0
-rtl8139_tls_hs_certificate_msg db 'Certificate',13,0
-rtl8139_tls_hs_certificate_verify_msg db 'CertificateVerify',13,0
-rtl8139_tls_hs_finished_msg db 'Finished',13,0
-
-; GhostTLS ServerHello field extraction
-rtl8139_tls_sh_legacy_msg db 'sh_legacy=',0
-rtl8139_tls_sh_cipher_msg db 'sh_cipher=',0
 rtl8139_tls_selected_cipher_msg db 'selected_cipher=',0
-rtl8139_tls_sh_extlen_msg db 'sh_ext_len=',0
-rtl8139_tls_sh_short_msg db 'ServerHello: short',13,0
-rtl8139_tls_sh_extensions_msg db 'ServerHello extensions',13,0
-rtl8139_tls_sh_ext_msg db 'ext=',0
-rtl8139_tls_sh_ext_len_msg db 'ext_len=',0
-rtl8139_tls_sh_supported_versions_name_msg db ' supported_versions',13,0
-rtl8139_tls_sh_key_share_name_msg db ' key_share',13,0
-rtl8139_tls_sh_selected_version_msg db 'selected_version=',0
-rtl8139_tls_sh_group_msg db 'group=',0
-rtl8139_tls_sh_x25519_name_msg db ' x25519',0
-rtl8139_tls_sh_key_len_msg db 'key_len=',0
-rtl8139_tls_sh_pubkey_saved_msg db 'server_pubkey saved',13,0
-
-rtl8139_tls_sh_ext_start dd 0
-rtl8139_tls_sh_ext_end dd 0
-rtl8139_tls_sh_ext_ptr dd 0
-rtl8139_tls_sh_ext_len dd 0
-rtl8139_tls_sh_cur_ext_len dd 0
-rtl8139_tls_sh_ext_type dw 0
+rtl8139_tcp_payload_wire_len_msg db 'payload_wire_len=',0
 rtl8139_tls_selected_version dw 0
 rtl8139_tls_selected_group dw 0
 rtl8139_tls_selected_cipher dw 0
@@ -5812,9 +5246,5 @@ rtl8139_tls_server_key_share_len dd 0
 rtl8139_tls_server_pubkey times 32 db 0
 
 ; Handshake message storage excludes the TLS record header.
-tls_serverhello_saved_len dd 0
-tls_serverhello_candidate_len dd 0
-tls_serverhello_saved times 384 db 0
-
 rtl8139_tcp_timeout_msg db 'TCP timeout: no SYN-ACK (check host listener / capture)',13,0
 rtl8139_tcp_refused_msg db 'TCP refused: RST received',13,0

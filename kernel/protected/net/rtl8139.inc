@@ -874,6 +874,7 @@ rtl8139_tlshello_cmd:
 
 .established:
     call tls_clienthello_prepare_keyshare
+    jc .entropy_failed
     call rtl8139_build_tcp_tls_clienthello
     call rtl8139_tx_submit_current_quiet
     inc dword [rtl8139_tcp_tx_count]
@@ -882,6 +883,7 @@ rtl8139_tlshello_cmd:
 
     mov esi, rtl8139_tls_clienthello_sent_msg
     call pm_print_string
+.entropy_failed:
     ret
 
 
@@ -906,6 +908,8 @@ rtl8139_tlstest_cmd:
     jne .done
 
     call rtl8139_tlshello_cmd
+    cmp byte [tls_client_ephemeral_ready], 1
+    jne .done
     call rtl8139_tlstest_pause
 
     call rtl8139_tlsrecv_cmd
@@ -967,6 +971,10 @@ rtl8139_tlstest_reset_state:
     mov word [rtl8139_tls_selected_cipher], 0
     mov dword [rtl8139_tls_server_key_share_len], 0
     mov byte [tls_shared_secret_ready], 0
+    mov byte [tls_client_ephemeral_ready], 0
+    mov byte [tls_handshake_secrets_ready], 0
+    mov byte [tls_handshake_key_iv_ready], 0
+    mov dword [tls_serverhello_saved_len], 0
 
     mov edi, rtl8139_tls_server_pubkey
     mov ecx, 32
@@ -5334,6 +5342,37 @@ rtl8139_print_tls_serverhello_fields:
     ; ServerHello body starts at EDI + 9.
     movzx ecx, word [rtl8139_tcp_last_payload_len]
 
+    ; Only accept one complete ServerHello handshake message in this
+    ; diagnostic path. Fragmented handshakes need TCP/TLS reassembly.
+    cmp dword [tls_serverhello_saved_len], 0
+    jne .done
+    mov eax, edi
+    add eax, 9
+    cmp eax, ecx
+    ja .short
+    movzx eax, byte [rtl8139_tcp_payload_buffer + edi + 3]
+    shl eax, 8
+    mov al, [rtl8139_tcp_payload_buffer + edi + 4]
+    cmp eax, 4
+    jb .short
+    cmp eax, 384
+    ja .short
+    mov ebx, edi
+    add ebx, 5
+    add ebx, eax
+    cmp ebx, ecx
+    ja .short
+    movzx edx, byte [rtl8139_tcp_payload_buffer + edi + 6]
+    shl edx, 8
+    mov dl, [rtl8139_tcp_payload_buffer + edi + 7]
+    shl edx, 8
+    mov dl, [rtl8139_tcp_payload_buffer + edi + 8]
+    add edx, 4
+    cmp edx, eax
+    jne .short
+    mov [tls_serverhello_candidate_len], eax
+    mov ecx, ebx
+
     ; Need at least up to session_id_len at body + 34.
     mov eax, edi
     add eax, 44
@@ -5393,9 +5432,25 @@ rtl8139_print_tls_serverhello_fields:
     add eax, edx
     mov [rtl8139_tls_sh_ext_end], eax
     cmp eax, ecx
-    ja .short
+    jne .short
 
     call rtl8139_parse_tls_serverhello_extensions
+
+    ; Keep the exact handshake bytes, independent of subsequent TCP RX.
+    cmp word [rtl8139_tls_selected_version], 0304h
+    jne .short
+    cmp word [rtl8139_tls_selected_cipher], 1303h
+    jne .short
+    cmp word [rtl8139_tls_selected_group], 001Dh
+    jne .short
+    cmp dword [rtl8139_tls_server_key_share_len], 32
+    jne .short
+    lea esi, [rtl8139_tcp_payload_buffer + edi + 5]
+    mov edi, tls_serverhello_saved
+    mov ecx, [tls_serverhello_candidate_len]
+    mov [tls_serverhello_saved_len], ecx
+    cld
+    rep movsb
 
     jmp .done
 
@@ -6020,3 +6075,8 @@ rtl8139_tls_selected_group dw 0
 rtl8139_tls_selected_cipher dw 0
 rtl8139_tls_server_key_share_len dd 0
 rtl8139_tls_server_pubkey times 32 db 0
+
+; Handshake message storage excludes the TLS record header.
+tls_serverhello_saved_len dd 0
+tls_serverhello_candidate_len dd 0
+tls_serverhello_saved times 384 db 0

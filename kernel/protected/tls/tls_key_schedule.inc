@@ -320,8 +320,12 @@ tlsks_input times 64 db 0
 tls_derive_handshake_secrets:
     pushad
 
+    mov byte [tls_handshake_secrets_ready], 0
+    mov byte [tls_handshake_key_iv_ready], 0
     cmp byte [tls_shared_secret_ready], 1
     jne .not_ready
+    cmp dword [tls_serverhello_saved_len], 0
+    je .not_ready
 
     call tls_build_handshake_transcript_hash
     call tls_build_empty_hash
@@ -395,28 +399,14 @@ tls_build_handshake_transcript_hash:
 
     call sha256_init
 
-    ; Hash ClientHello as sent on wire.
-    mov esi, tls_clienthello_payload
-    mov ecx, tls_clienthello_len
+    ; TLS transcript hashes handshake messages, NOT record headers.
+    mov esi, tls_clienthello_payload + 5
+    mov ecx, tls_clienthello_len - 5
     call sha256_update
 
-    ; Hash first received TLS record, expected ServerHello.
-    ; Total ServerHello record length = 5 + record_length.
-    movzx eax, byte [rtl8139_tcp_payload_buffer + 3]
-    shl eax, 8
-    movzx edx, byte [rtl8139_tcp_payload_buffer + 4]
-    or eax, edx
-    add eax, 5
-
-    ; Cap to stored payload length for safety.
-    movzx ecx, word [rtl8139_tcp_last_payload_len]
-    cmp eax, ecx
-    jbe .len_ok
-    mov eax, ecx
-
-.len_ok:
-    mov esi, rtl8139_tcp_payload_buffer
-    mov ecx, eax
+    ; ServerHello was saved before the next TCP segment overwrote RX.
+    mov esi, tls_serverhello_saved
+    mov ecx, [tls_serverhello_saved_len]
     call sha256_update
 
     mov edi, tls_transcript_hash
@@ -589,6 +579,7 @@ tls_handshake_not_ready_msg db 'handshake secrets: shared_secret not ready',13,0
 tls_derive_handshake_key_iv:
     pushad
 
+    mov byte [tls_handshake_key_iv_ready], 0
     cmp byte [tls_handshake_secrets_ready], 1
     jne .not_ready
 

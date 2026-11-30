@@ -69,3 +69,46 @@ rngtest:
     ret
 
 rng_test_msg db 'GhostCrypto RNG test',13,0
+; Hardware entropy for network cryptography. Unlike rng_next32, this
+; must never fall back to a deterministic seed or a timer.
+; EDI = output, ECX = byte count (multiple of 4). CF set on failure;
+; on failure the entire caller buffer is erased. Preserves registers.
+rng_secure_fill:
+    pushad
+    cld
+    test ecx, 3
+    jnz .fail
+    mov esi, ecx
+    mov ebp, edi
+    mov eax, 1
+    cpuid
+    bt ecx, 30
+    jnc .erase
+    mov ecx, esi
+.next:
+    test ecx, ecx
+    jz .ok
+    mov ebx, 10
+.retry:
+    rdrand eax
+    jc .store
+    dec ebx
+    jnz .retry
+    jmp .erase
+.store:
+    stosd
+    sub ecx, 4
+    jmp .next
+.erase:
+    mov edi, ebp
+    mov ecx, esi
+    xor eax, eax
+    rep stosb
+.fail:
+    popad
+    stc
+    ret
+.ok:
+    popad
+    clc
+    ret

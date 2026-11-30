@@ -26,9 +26,10 @@ The project is developed as a learning and research platform to explore how mode
 | Curve25519 Field Arithmetic | ✅ Working      |
 | X25519                      | ✅ Working      |
 | TLS Key Schedule Foundations | ✅ Experimental |
-| TLS Record Parsing          | ✅ Experimental |
+| TLS 1.3 with Pinned Leaf     | ✅ Local QEMU tests |
 | GhostTor Relay Seed         | ✅ Experimental |
-| Tor Link Protocol           | ⬜ Planned      |
+| Tor Cell Framing and ntor   | ✅ Local QEMU vectors |
+| Tor Relay Channel           | ⬜ Planned      |
 
 ---
 
@@ -73,7 +74,8 @@ The project is developed as a learning and research platform to explore how mode
 * Minimal parser for relay lines and ntor keys
 * Relay candidate count output
 * Selected relay state storage for future GhostTor steps
-* No Tor link cells, circuit creation, or anonymity yet
+* Link 4/5 cell framing, CREATE2/CREATED2 encoding and client ntor tested with local vectors
+* Relay channel authentication and circuit creation remain pending
 
 ### Cryptography
 
@@ -444,6 +446,8 @@ tlsget
 ```
 
 The `tlsget` diagnostic requests `/` with `Host: ghostos.local` after authenticating the configured leaf certificate.
+
+`make test-ntor` boots the guest and runs the Tor cell and ntor reference tests.
 
 On Windows, with an image already built and the listener and QEMU both running on Windows:
 

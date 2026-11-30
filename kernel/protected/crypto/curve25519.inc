@@ -189,10 +189,12 @@ x25519_generate_shared_secret_skeleton:
     mov esi, x25519_peer_public_key
     mov edi, x25519_x1
     call curve25519_fe_copy
+    and byte [x25519_x1 + 31], 7Fh
 
     mov esi, x25519_peer_public_key
     mov edi, x25519_x3
     call curve25519_fe_copy
+    and byte [x25519_x3 + 31], 7Fh
 
     call x25519_ladder_loop_skeleton
 

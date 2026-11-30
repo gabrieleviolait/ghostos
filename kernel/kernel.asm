@@ -74,6 +74,8 @@ halt_cpu:
 %include "kernel/protected/tls/tls_certificate.inc"
 %include "kernel/protected/tls/tls_handshake.inc"
 %include "kernel/protected/tls/tls_session.inc"
+%include "kernel/protected/tor/ntor.inc"
+%include "kernel/protected/tor/cells.inc"
 %include "kernel/protected/net/rtl8139.inc"
 %include "kernel/protected/syscalls.inc"
 %include "kernel/protected/gex.inc"

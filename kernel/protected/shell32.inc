@@ -123,6 +123,14 @@ shell32_loop:
     call pm_starts_with_word
     jc pm_do_torconn
 
+    mov edi, pm_cmd_ntortest
+    call pm_starts_with_word
+    jc pm_do_ntortest
+
+    mov edi, pm_cmd_torcelltest
+    call pm_starts_with_word
+    jc pm_do_torcelltest
+
     mov edi, pm_cmd_torversions
     call pm_starts_with_word
     jc pm_do_torversions
@@ -752,20 +760,20 @@ pm_do_torversions:
     call rtl8139_dump_bytes
     jmp shell32_loop
 
+pm_do_ntortest:
+    call tor_ntor_test
+    jmp shell32_loop
+
+pm_do_torcelltest:
+    call tor_cell_test
+    jmp shell32_loop
+
 ghosttor_build_versions_cell:
-    mov byte [ghosttor_versions_cell], 0
-    mov byte [ghosttor_versions_cell + 1], 0
-    mov byte [ghosttor_versions_cell + 2], 7
-    mov byte [ghosttor_versions_cell + 3], 0
-    mov byte [ghosttor_versions_cell + 4], 6
-    mov byte [ghosttor_versions_cell + 5], 0
-    mov byte [ghosttor_versions_cell + 6], 3
-    mov byte [ghosttor_versions_cell + 7], 0
-    mov byte [ghosttor_versions_cell + 8], 4
-    mov byte [ghosttor_versions_cell + 9], 0
-    mov byte [ghosttor_versions_cell + 10], 5
-    mov word [ghosttor_versions_payload_len], 6
-    mov word [ghosttor_versions_cell_len], 11
+    mov edi, ghosttor_versions_cell
+    call tor_build_versions
+    mov [ghosttor_versions_cell_len], ax
+    sub eax, 5
+    mov [ghosttor_versions_payload_len], ax
     ret
 
 torpick_find_relay:
@@ -1466,7 +1474,8 @@ pm_help_msg db \
 'RX1: rxdump rxpoll rxpeek rxpacket rxipv4dump',13,\
 'RX2: rxkick rxdebug rxreset rxmode rxtest rxstatus',13,\
 'TASK: tasks yield',13,\
-'GHOSTTOR: torrelays torpick torstate torconn torversions',13,\
+'GHOSTTOR: torrelays torpick torstate torconn torversions ntortest',13,\
+'          torcelltest',13,\
 'FS: ls cat browse run halt',13,0
 pm_version_msg db 'ghost32',13,0
 pm_unknown_msg db '?',13,0
@@ -1510,6 +1519,8 @@ pm_cmd_torrelays db 'torrelays',0
 pm_cmd_torpick db 'torpick',0
 pm_cmd_torstate db 'torstate',0
 pm_cmd_torconn db 'torconn',0
+pm_cmd_ntortest db 'ntortest',0
+pm_cmd_torcelltest db 'torcelltest',0
 pm_cmd_torversions db 'torversions',0
 pm_cmd_run db 'run',0
 pm_cmd_version db 'version',0
@@ -1602,7 +1613,7 @@ torversions_header_msg db 'GhostTor VERSIONS cell',13,0
 torversions_circ_id_msg db 'circ_id=',0
 torversions_cmd_msg db 'cmd=',0
 torversions_len_msg db 'len=',0
-torversions_versions_msg db 'versions=3,4,5',13,0
+torversions_versions_msg db 'versions=4,5',13,0
 torversions_cell_msg db 'cell=',0
 torpick_index_msg db 'index=',0
 torpick_nickname_msg db 'nickname=',0

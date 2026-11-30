@@ -70,3 +70,7 @@ test-tcp: img
 .PHONY: test-tls
 test-tls: img
 	$(PYTHON) -B tests/qemu_tls.py --qemu "$(QEMU)"
+
+.PHONY: test-ntor
+test-ntor: img
+	$(PYTHON) -B tests/qemu_ntor.py --qemu "$(QEMU)"
